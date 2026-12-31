@@ -97,7 +97,7 @@ impl GpuMemory for AmdSysfs {
 
     fn dedicated_gb(&self) -> Option<f64> {
         let vram = self.read_bytes("mem_info_vram_total").ok()?;
-        (self.read_bytes_or_zero("mem_info_gtt_total") > 0).then(|| vram as f64 / BYTES_PER_GIB)
+        (self.read_bytes_or_zero("mem_info_gtt_total") > 0).then_some(vram as f64 / BYTES_PER_GIB)
     }
 
     fn used_gb(&self) -> Result<f64> {
