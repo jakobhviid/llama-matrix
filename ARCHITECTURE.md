@@ -463,7 +463,8 @@ That is `ROADMAP.md`'s *evict_cost from recency*.
 | llama-matrix | capacity router |
 |---|---|
 | GPU ceiling | pool `gpu` = `budget − margin − baseline − aux_gpu`, MiB |
-| host ceiling | pool `ram` = `host_budget − host_margin − host_baseline − aux_host`, MiB (with `on_host_overflow` `exclude` or `error`) |
+| host ceiling | pool `ram` = `host_budget − host_margin − host_baseline − aux_host − spill`, MiB (with `on_host_overflow` `exclude` or `error`) |
+| GTT spill | `spill` = `max(0, ceiling − vram_total)`: on a pool that spans VRAM and GTT, what a full `gpu` pool takes from host RAM, which no solo host reading contains |
 | aux ride-along | aux use 0 of every pool; their total is reserved up front |
 | `[groups]` entry | pool `group_<name>` of 1, each non-aux member uses 1 |
 | `max_models_per_set` | pool `models`, each non-aux model uses 1 |

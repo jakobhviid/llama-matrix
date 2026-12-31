@@ -104,7 +104,11 @@ enum Cmd {
         out: Option<String>,
     },
     /// Show what's out of sync: the config's routing vs what build would write, entry by entry.
-    Drift,
+    Drift {
+        /// Exit with status 2 when the live routing is not in sync (1 stays an error).
+        #[arg(long)]
+        check: bool,
+    },
     /// Load the tightest combination that fits and check it really does (GPU-touching).
     ///
     /// Every footprint is measured alone and then summed. This is the step that tests
@@ -258,7 +262,13 @@ fn run(cli: Cli) -> Result<()> {
             only,
         }) => cmd_measure(config, endpoint, force, only, json)?,
         Some(Cmd::Setup { config, endpoint }) => cmd_setup(config, endpoint, json)?,
-        Some(Cmd::Drift) => cmd_drift(json)?,
+        Some(Cmd::Drift { check }) => {
+            if !cmd_drift(json)? && check {
+                use std::io::Write;
+                std::io::stdout().flush()?;
+                std::process::exit(2);
+            }
+        }
         Some(Cmd::Validate { config, endpoint, set }) => {
             cmd_validate(config, endpoint, set, json)?
         }
@@ -337,8 +347,9 @@ fn open_store(config_dir: &Path, json: bool) -> Result<cache::Store> {
     Ok(store)
 }
 
-/// `drift` - compare the live config's routing to a fresh build, entry by entry (read-only).
-fn cmd_drift(json: bool) -> Result<()> {
+/// `drift` - compare the live config's routing to a fresh build, entry by entry
+/// (read-only). Returns whether the live routing is in sync.
+fn cmd_drift(json: bool) -> Result<bool> {
     let policy = Policy::load(PathBuf::from("llama-matrix.toml"))?;
     let config_dir = std::env::current_dir()?;
     let config_path = policy.config.clone().unwrap_or_else(|| "config.yaml".to_string());
@@ -351,7 +362,7 @@ fn cmd_drift(json: bool) -> Result<()> {
         } else {
             ui::warn("no measurements yet - run `llama-matrix measure`");
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let planned = Planned::resolve(&config_path, &policy, None, &store)?;
@@ -361,7 +372,11 @@ fn cmd_drift(json: bool) -> Result<()> {
     // host figures that move with the box) never count, and a difference is listed.
     let live = drift::live_entries(&config_text)?;
     let fresh = drift::fresh_entries(&planned.router_text(), &planned.model_lines())?;
-    let changes = drift::changes(&live, &fresh);
+    let mut changes = drift::changes(&live, &fresh);
+    // What the apply writes before what it removes: on a 1.x config the legacy
+    // `matrix.*` entries sort first and would bury every addition.
+    changes.sort_by_key(|change| change.path.starts_with("matrix."));
+    let uncharged = drift::uncharged(&config_text)?;
     let has_routing = live.keys().any(|path| path.starts_with("routing.router"));
     let legacy_matrix = live.keys().any(|path| path.starts_with("matrix."));
     let in_sync = changes.is_empty();
@@ -373,11 +388,22 @@ fn cmd_drift(json: bool) -> Result<()> {
             has_routing,
             legacy_matrix,
             changes,
+            uncharged,
             excluded: planned.excluded().to_vec(),
             unconfirmed: planned.unconfirmed().to_vec(),
         };
         println!("{}", serde_json::to_string(&doc)?);
-        return Ok(());
+        return Ok(in_sync);
+    }
+
+    if !uncharged.is_empty() {
+        ui::warn(&format!(
+            "{} model(s) carry no `capacities`, so llama-swap's capacity router charges them \
+             nothing and loads them beside anything (an out-of-memory risk): {}. Run \
+             `llama-matrix measure` and `build --apply`",
+            uncharged.len(),
+            uncharged.join(", ")
+        ));
     }
 
     if in_sync {
@@ -398,6 +424,46 @@ fn cmd_drift(json: bool) -> Result<()> {
                 "the live config carries a legacy top-level `matrix:`; the next `build --apply` \
                  removes it and writes `routing.router`",
             );
+        }
+        // One line per section first, so a long list still reads at a glance.
+        let section = |path: &str| -> &'static str {
+            if path.starts_with("matrix.") {
+                "legacy matrix"
+            } else if path.starts_with("routing.") {
+                "routing.router"
+            } else {
+                "models"
+            }
+        };
+        for name in ["routing.router", "models", "legacy matrix"] {
+            let in_section: Vec<&drift::Change> =
+                changes.iter().filter(|change| section(&change.path) == name).collect();
+            if in_section.is_empty() {
+                continue;
+            }
+            let count = |test: fn(&drift::Change) -> bool| in_section.iter().filter(|c| test(c)).count();
+            let added = count(|c| c.live.is_none());
+            let removed = count(|c| c.fresh.is_none());
+            let changed = in_section.len() - added - removed;
+            let mut parts = Vec::new();
+            for (n, what) in [(added, "added"), (changed, "changed"), (removed, "removed")] {
+                if n > 0 {
+                    parts.push(format!("{n} {what}"));
+                }
+            }
+            let stanzas = if name == "models" {
+                let mut ids: Vec<&str> = in_section
+                    .iter()
+                    .filter_map(|change| change.path.strip_prefix("models.").and_then(|rest| rest.rsplit_once('.').map(|(head, _)| head)))
+                    .map(|head| head.strip_suffix(".capacities").unwrap_or(head))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                format!(" across {} stanza(s)", ids.len())
+            } else {
+                String::new()
+            };
+            ui::info(&format!("  {name}: {}{stanzas}", parts.join(", ")));
         }
         const SHOWN: usize = 40;
         for change in changes.iter().take(SHOWN) {
@@ -427,7 +493,7 @@ fn cmd_drift(json: bool) -> Result<()> {
             planned.unconfirmed().len()
         ));
     }
-    Ok(())
+    Ok(in_sync)
 }
 
 /// `setup` - provision llama-matrix.toml (discover config + endpoint, probe budget).
@@ -964,7 +1030,7 @@ fn cmd_build(
                         .join(" and ")
                 ));
             }
-            if !result.verified {
+            if !result.verified && !no_verify {
                 ui::warn("could not fully verify the reload: check llama-swap's log");
             }
             if let Planned::Capacity(_) = planned {

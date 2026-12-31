@@ -340,6 +340,8 @@ pub struct Resolved {
     pub footprints: Vec<ModelFootprint>,
     pub budget: f64,
     pub baseline: f64,
+    /// Dedicated VRAM, when the GPU pool also spans GTT (see `cache::BoxMeta`).
+    pub vram_total: Option<f64>,
     /// The host budget, or why the host side cannot be planned.
     pub host: std::result::Result<HostBudget, String>,
     /// Models with no usable measurement.
@@ -486,6 +488,16 @@ pub fn resolve_footprints(
         // the difference is load-bearing, because "unknown" for one never-measurable
         // model would disable the host check for the whole plan, permanently.
         if record.model_type == ModelType::TtsProxy {
+            // Typed a proxy (usually by `[types]`) while its command starts a real
+            // server: it is charged no host RAM and no slot, yet runs a process.
+            if !crate::model::looks_like_proxy(&record.cmd) {
+                suspect.push(format!(
+                    "`{}` is typed `tts-proxy`, which is charged no host RAM and no model slot, \
+                     but its command starts a real server. If llama-swap runs it, drop it from \
+                     `[types]` so it is planned by what it runs",
+                    record.id
+                ));
+            }
             footprints.push(ModelFootprint {
                 id: record.id.clone(),
                 model_type: record.model_type,
@@ -587,6 +599,7 @@ pub fn resolve_footprints(
         footprints,
         budget,
         baseline: box_meta.baseline,
+        vram_total: box_meta.vram_total,
         host: host_budget,
         unmeasured,
         unconfirmed,
@@ -618,6 +631,7 @@ pub fn plan_matrix(resolved: Resolved, policy: &Policy) -> Result<MatrixPlan> {
         footprints,
         budget,
         baseline,
+        vram_total: _,
         host: host_budget,
         unmeasured,
         unconfirmed,

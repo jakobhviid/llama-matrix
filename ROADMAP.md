@@ -40,6 +40,21 @@ says which, and under the capacity router the first eviction prints the `capacit
 line. `measure` already reads `/logs/stream/upstream` for Gufo; reading the proxy's
 own log after the write would turn "check the log" into a reported result.
 
+### `build --explain <id>` and a `fits` query
+
+The plan carries how each usage was derived, and the preview shows only the result.
+`build --explain <id>` would print one line per pool ("ram 2980 = d_host 420 + cache
+2560 from `--cache-ram-bytes`"), and `llama-matrix fits <id> <id> ...` would answer the
+question an operator asks ("will this unload the house model?") with yes or no and the
+headroom per pool. Both are arithmetic over a pure build.
+
+### Ask llama-swap for a strict capacity mode
+
+llama-swap reads an omitted `capacities` as zero, so a stanza nobody charged loads
+beside anything and `-validate` accepts it. `drift` names such models, but only when it
+runs. An upstream option requiring every model to declare every pool would make the
+gap a load error.
+
 ### Check the host budget per model, not all-or-nothing
 
 One model without a `d_host` disables the host dimension for the whole plan, on the
@@ -242,6 +257,10 @@ supported. The capacity router has no sets to enumerate, so none of them applies
   are chosen by walking a curve with a cliff in it (SPEC §1.4.1), and the plan reports
   a single point on each. A pure `build` could re-solve at two or three points and
   print the shape; the risk is turning one number into a table nobody reads.
+- **GTT spill in the per-set host check.** The capacity `ram` pool holds back what a
+  full `gpu` pool takes from host RAM beyond dedicated VRAM (SPEC §3.2). The matrix
+  router's per-set host total does not yet add each set's own overflow past
+  `vram_total`.
 - **Readable output (short vars / set names).** Mint `vars` aliases (and/or shorter set
   names) so the block reads `+g_gemma` rather than `+g_gemma_4_26b_a4b_q4qat`. Cosmetic;
   full ids work as-is on llama-swap v243+. The `vars:` syntax is not in the README

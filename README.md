@@ -61,7 +61,7 @@ cargo build --release   # binary at target/release/llama-matrix
 llama-matrix setup           # find config.yaml + endpoint, detect the GPU budget, write llama-matrix.toml
 llama-matrix measure         # load each model alone, record its real footprint (minutes, the first time)
 llama-matrix build           # preview the routing it would write (stdout; writes nothing)
-llama-matrix build --apply   # write it into config.yaml: version check, backup, liveness check
+llama-matrix build --apply   # write it into config.yaml: version check, backup, liveness check (--no-verify skips the last)
 llama-matrix drift           # later: is the live config still what a fresh build would write?
 llama-matrix validate        # load the tightest combination that fits; does the sum hold?
 ```
@@ -188,6 +188,11 @@ capacity: model=... evict=... pools=... search_nodes=... search_limited=...
 No such line yet only means nothing has needed evicting. Request models until something
 must go, and it appears.
 
+llama-swap reads a model stanza with no `capacities` as using nothing, and `-validate`
+accepts it, so a model added after the last apply would load beside anything.
+`llama-matrix drift` names such models, and `drift --check` exits 2 whenever the live
+config is out of sync, for a health check to gate on.
+
 ## Commands
 
 | command | what it does |
@@ -195,7 +200,7 @@ must go, and it appears.
 | `setup` | find your config + endpoint, detect the budget, write `llama-matrix.toml` |
 | `measure` | load each model alone and record its real footprint (GPU-touching, cached) |
 | `build` | plan the routing; prints it, `--out FILE` writes it, `--apply` writes it into `config.yaml` |
-| `drift` | list, entry by entry, where the live config differs from a fresh build (read-only) |
+| `drift` | list, entry by entry, where the live config differs from a fresh build (read-only; `--check` exits 2 on drift) |
 | `validate` | load the tightest combination that fits and compare what it occupies with the prediction (GPU-touching) |
 | `configure` | get, set, unset and list the scalar settings (`router`, `budget`, `margin`, caps, …) |
 | `prune` | drop measurements whose weight files are gone (a bare `prune` previews; `--yes` deletes) |

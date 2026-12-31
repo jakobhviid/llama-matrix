@@ -180,6 +180,8 @@ pub struct MeasureSummary {
     pub baseline_was: Option<f64>,
     pub baseline: f64,
     pub detected_total: f64,
+    /// Dedicated VRAM, when the pool also spans GTT (see `GpuMemory::dedicated_gb`).
+    pub vram_total: Option<f64>,
     /// Host RAM with nothing loaded, and the box total, when the box can report
     /// them. Recorded so `build` can check a pack against the host as well as the
     /// GPU (SPEC §7.4); `None` on a box with no way to read it.
@@ -986,6 +988,7 @@ pub fn sweep(
 
     let mut summary = MeasureSummary {
         detected_total: gpu.total_gb()?,
+        vram_total: gpu.dedicated_gb().map(round2),
         store_written_by_newer: store.written_by_newer()?,
         weights_refreshed,
         ..Default::default()
@@ -1493,6 +1496,7 @@ pub fn sweep(
     store.write_box(&BoxMeta {
         baseline: round2(summary.baseline),
         detected_total: Some(round2(summary.detected_total)),
+        vram_total: summary.vram_total,
         host_total: summary.host_total,
         host_baseline: summary.host_baseline,
         date: Some(today),

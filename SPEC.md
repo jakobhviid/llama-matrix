@@ -317,6 +317,7 @@ property of `(model, box)`, so they must not travel with the weights).
 {
   "baseline": 0.16,           // GB, empty pool occupancy: the LOWEST settled reading of the sweep (§7.3)
   "detected_total": 111.5,    // GB physical pool at sweep time (build may override via budget)
+  "vram_total": 96.0,         // GB dedicated VRAM, only where the pool also spans GTT (AMD); omitted otherwise
   "host_total": 31.7,         // GB host RAM on the box (§7.4); omitted where unreadable
   "host_baseline": 4.2,       // GB host RAM held with nothing loaded (§7.4)
   "date": "2026-01-01",       // last sweep
@@ -529,12 +530,19 @@ number:
 | pool | present when | size |
 |---|---|---|
 | `gpu` | always | `budget − margin − baseline − aux_gpu`, in MiB |
-| `ram` | the host side can be planned (§7.4) **and** `on_host_overflow` is `exclude` or `error` | `host_budget − host_margin − host_baseline − aux_host`, in MiB |
+| `ram` | the host side can be planned (§7.4) **and** `on_host_overflow` is `exclude` or `error` | `host_budget − host_margin − host_baseline − aux_host − spill`, in MiB |
 | `models` | `max_models_per_set` is set | the cap |
 | `caches` | `max_cache_holders_per_set` is set | the cap |
 | `group_<name>` | a `[groups]` entry has at least one non-aux member with a footprint | `1` |
 
 `aux_gpu` and `aux_host` are the summed `d_total` and host cost of the aux models.
+`spill` is what a full GPU pool takes from host RAM beyond dedicated VRAM,
+`max(0, ceiling − vram_total)`, on a device whose pool spans VRAM and GTT (`vram_total`
+in `_box.json`; 0 when the box records none). Every host reading is taken with one
+model loaded, below the VRAM line, so none of them contains that overflow: a
+combination that fills the `gpu` pool would otherwise take host RAM nobody is charged
+for. The router header says how much `ram` holds back. A `ram` pool of zero or less is
+an error, as for `gpu`.
 A group's pool name is `group_` plus its name with every character outside
 `[A-Za-z0-9]` replaced by `_`. A `gpu` pool of zero or less is an error: the build
 refuses rather than write a pool nothing fits in. With `on_host_overflow = "warn"`
@@ -765,7 +773,9 @@ llama-matrix reads a standard llama-swap `config.yaml`:
 Hand-set proxy entries (e.g. a fronted TTS service with a placeholder `cmd`) are
 typed `tts-proxy` and excluded from the measure worklist; their footprint is set in
 their `measurements/<id>.json` by hand (often ~0 GPU), and `build` names them as
-hand-set.
+hand-set. A proxy is charged no host RAM and no model slot, so a model typed
+`tts-proxy` (by `[types]`) whose command starts a real server draws a warning naming
+it.
 
 Gufo serves every task from one binary, so its commands are typed by the word after
 `serve`, ahead of every other rule. The binary has to be the command's first word, by
@@ -1079,7 +1089,7 @@ a wrong one. `build` says so ("host RAM not budgeted: …") rather than leaving 
 warnings" to be read as "the host was checked and is fine".
 
 **The check, under the capacity router.** Host RAM is the `ram` pool (§3.2), sized
-`host_budget - host_margin - host_baseline - aux_host`, and each model uses its
+`host_budget - host_margin - host_baseline - aux_host - spill` (spill: §3.2), and each model uses its
 `host_gb`; llama-swap then keeps every resident combination within it. The pool is
 written only with `on_host_overflow` set to `exclude` or `error`: with `warn` the
 host side is reported (`host_skipped` in `--json`) and does not bind.
@@ -1359,9 +1369,18 @@ and says how many more `--json` lists.
 
 A live config with no `routing.router` and no legacy `matrix:` is reported as
 carrying no generated routing. A legacy `matrix:` is named, since the next apply
-moves it under `routing.router`. Models planned alone (capacity) or excluded
-(matrix), and unconfirmed footprints, are counted below the comparison. `drift`
-exits 0 either way: `in_sync` is the machine signal.
+removes it. A count per section (`routing.router`, `models` with the number of
+stanzas, `legacy matrix`) heads the list, and additions and changes are listed before
+legacy removals. Models planned alone (capacity) or excluded (matrix), and
+unconfirmed footprints, are counted below the comparison.
+
+**Uncharged models.** When the live router is capacity, every `models:` stanza without
+a `capacities` key is named (`uncharged`): llama-swap reads an omitted usage as zero
+and its `-validate` accepts the stanza, so such a model loads beside anything. It also
+counts as drift, since a fresh build charges it.
+
+**Exit status.** `drift` exits 0 in sync or not, and 1 on an error. With `--check` it
+exits 2 when the live routing is not in sync (no measurements counts as not in sync).
 
 ## 11. `--json` shapes
 
@@ -1376,7 +1395,7 @@ to stderr. A fatal error under `--json` is `{"error": "…"}`. With no measureme
  "pools": {"gpu": 107970, "ram": 22650, "models": 6, "group_images": 1},
  "models": {"<id>": {"capacities": {"gpu": 71394, "ram": 4332, "models": 1, "group_images": 0},
                      "evict_cost": 31, "basis": "measured"}},
- "aux": ["…"], "aux_gpu_gb": 1.9, "aux_host_gb": 0.76,
+ "aux": ["…"], "aux_gpu_gb": 1.9, "aux_host_gb": 0.76, "gtt_spill_gb": 11.5,
  "alone": [], "unconfirmed": [], "host_ceiling": 26.97, "host_skipped": null,
  "cheaper": [], "warnings": []}
 ```
@@ -1418,7 +1437,7 @@ read.
 ```json
 {"in_sync": false, "router": "capacity", "has_routing": true, "legacy_matrix": false,
  "changes": [{"path": "models.chat-a.capacities.gpu", "live": "71394", "fresh": "71400"}],
- "excluded": [], "unconfirmed": []}
+ "uncharged": [], "excluded": [], "unconfirmed": []}
 ```
 
 `changes` lists **every** differing entry; `live` is `null` for an addition and

@@ -86,6 +86,9 @@ pub struct CapacityPreview {
     pub aux: Vec<String>,
     pub aux_gpu_gb: f64,
     pub aux_host_gb: f64,
+    /// Host RAM held out of the `ram` pool for what a full `gpu` pool takes beyond
+    /// dedicated VRAM (0 without a VRAM/GTT split).
+    pub gtt_spill_gb: f64,
     /// Models charged every pool in full, so they only ever run alone.
     pub alone: Vec<String>,
     pub unconfirmed: Vec<String>,
@@ -106,6 +109,7 @@ impl CapacityPreview {
             aux: plan.aux.clone(),
             aux_gpu_gb: plan.aux_gpu_gb,
             aux_host_gb: plan.aux_host_gb,
+            gtt_spill_gb: plan.gtt_spill_gb,
             alone: plan.alone.clone(),
             unconfirmed: plan.unconfirmed.clone(),
             host_ceiling: plan.host_ceiling,
@@ -154,6 +158,9 @@ pub struct Drift {
     /// Does it carry a legacy top-level `matrix:` that the next apply migrates?
     pub legacy_matrix: bool,
     pub changes: Vec<crate::drift::Change>,
+    /// Models the live capacity router charges nothing, because their stanza has no
+    /// `capacities` (llama-swap reads an omitted usage as zero).
+    pub uncharged: Vec<String>,
     pub excluded: Vec<String>,
     pub unconfirmed: Vec<String>,
 }

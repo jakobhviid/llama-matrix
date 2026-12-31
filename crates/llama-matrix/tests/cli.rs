@@ -429,3 +429,37 @@ fn drift_detects_missing_then_synced_then_changed_routing() {
     assert_eq!(changes[0]["live"], "30720", "{doc}");
     assert_eq!(changes[0]["fresh"], "31744", "{doc}");
 }
+
+/// llama-swap reads an omitted `capacities` as zero, so a model added after the last
+/// apply loads beside anything. `drift` names it, and `--check` turns any drift into
+/// exit status 2 for scripts.
+#[test]
+fn drift_names_a_model_the_capacity_router_charges_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    write_working_dir(dir.path());
+    unreachable_endpoint(dir.path(), "");
+    apply(dir.path(), &["--no-verify"]);
+    Command::cargo_bin("llama-matrix")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["drift", "--check"])
+        .assert()
+        .code(0);
+
+    let config = fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    fs::write(
+        dir.path().join("config.yaml"),
+        config.replace("models:\n", "models:\n  \"late\":\n    cmd: \"/app/llama-server -m /models/late.gguf\"\n"),
+    )
+    .unwrap();
+    let doc = drift_json(dir.path());
+    assert_eq!(doc["uncharged"][0], "late", "{doc}");
+    assert_eq!(doc["in_sync"], false, "{doc}");
+    Command::cargo_bin("llama-matrix")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["drift", "--check"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("charges them nothing"));
+}

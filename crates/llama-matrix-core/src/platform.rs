@@ -36,6 +36,12 @@ pub trait GpuMemory {
     fn used_split_gb(&self) -> Option<(f64, f64)> {
         None
     }
+    /// Dedicated VRAM, in GB, on a device whose pool also spans GTT (host RAM the GPU
+    /// maps). Whatever a combination allocates beyond it is taken from host RAM, which
+    /// no model's solo host reading contains. `None` where there is no such split.
+    fn dedicated_gb(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// AMD `amdgpu` sysfs backend. Unified-memory APUs expose a VRAM carve-out plus a
@@ -87,6 +93,11 @@ impl GpuMemory for AmdSysfs {
         let vram = self.read_bytes("mem_info_vram_total")?;
         let gtt = self.read_bytes_or_zero("mem_info_gtt_total");
         Ok((vram + gtt) as f64 / BYTES_PER_GIB)
+    }
+
+    fn dedicated_gb(&self) -> Option<f64> {
+        let vram = self.read_bytes("mem_info_vram_total").ok()?;
+        (self.read_bytes_or_zero("mem_info_gtt_total") > 0).then(|| vram as f64 / BYTES_PER_GIB)
     }
 
     fn used_gb(&self) -> Result<f64> {
@@ -381,6 +392,7 @@ mod tests {
         let amd = AmdSysfs::at(device);
         assert!((amd.total_gb().unwrap() - 112.0).abs() < 1e-6);
         assert!((amd.used_gb().unwrap() - 11.0).abs() < 1e-6);
+        assert_eq!(amd.dedicated_gb(), Some(96.0));
 
         // The per-pool split is reported too, and sums to the total occupancy.
         let (vram, gtt) = amd.used_split_gb().expect("amdgpu exposes both pools");

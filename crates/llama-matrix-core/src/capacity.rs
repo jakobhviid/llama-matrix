@@ -9,7 +9,8 @@
 //! | llama-matrix | capacity router |
 //! |---|---|
 //! | GPU ceiling | pool `gpu`: `budget - margin - baseline - aux`, in MiB |
-//! | host ceiling | pool `ram`: `host_total - host_margin - host_baseline - aux`, in MiB |
+//! | host ceiling | pool `ram`: `host_total - host_margin - host_baseline - aux - spill`, in MiB |
+//! | GTT spill | `max(0, ceiling - vram_total)`: GPU memory a full `gpu` pool takes from host RAM |
 //! | aux ride-along | aux uses nothing; its total is taken out of `gpu` and `ram` up front |
 //! | `[groups]` entry | pool `group_<name>` of 1, each member using 1 |
 //! | `max_models_per_set` | pool `models`, each non-aux model using 1 |
@@ -53,6 +54,8 @@ pub struct CapacityPlan {
     pub aux: Vec<String>,
     pub aux_gpu_gb: f64,
     pub aux_host_gb: f64,
+    /// Host RAM a full `gpu` pool takes beyond dedicated VRAM, held out of `ram`.
+    pub gtt_spill_gb: f64,
     /// Models charged every pool in full, so they run alone: unmeasured, excluded as
     /// unconfirmed, or larger than a pool. llama-swap still serves them; this is
     /// what keeps an unknown footprint from reading as free.
@@ -96,6 +99,7 @@ pub fn plan_capacity(resolved: Resolved, policy: &Policy, ids: &[String]) -> Res
         footprints,
         budget,
         baseline,
+        vram_total,
         host,
         unmeasured,
         unconfirmed,
@@ -118,6 +122,13 @@ pub fn plan_capacity(resolved: Resolved, policy: &Policy, ids: &[String]) -> Res
     let aux_gpu: f64 = aux.iter().map(|model| model.d_total).sum();
     let aux_host: f64 = aux.iter().map(|model| model.host_gb.unwrap_or(0.0)).sum();
 
+    // A device whose pool spans GTT serves whatever does not fit its dedicated VRAM
+    // from host RAM. Each model's host reading was taken alone, below the VRAM line,
+    // so none of it contains that overflow: a combination that fills the `gpu` pool
+    // takes up to this much host RAM that no model is charged for, and the `ram` pool
+    // gives it up front.
+    let gtt_spill_gb = vram_total.map_or(0.0, |vram| (ceiling - vram).max(0.0));
+
     // ---- pools ----
     let mut pools: IndexMap<String, i64> = IndexMap::new();
     pools.insert("gpu".to_string(), mib_down(ceiling - baseline - aux_gpu));
@@ -129,7 +140,20 @@ pub fn plan_capacity(resolved: Resolved, policy: &Policy, ids: &[String]) -> Res
     let (host_ceiling, host_skipped) = match (&host, policy.on_host_overflow) {
         (Ok(host), OnHostOverflow::Exclude | OnHostOverflow::Error) => {
             let host_ceiling = host.total - policy.host_margin;
-            pools.insert("ram".to_string(), mib_down(host_ceiling - host.baseline - aux_host));
+            let ram = mib_down(host_ceiling - host.baseline - aux_host - gtt_spill_gb);
+            if ram <= 0 {
+                anyhow::bail!(
+                    "the host RAM pool is empty: {:.1} GB of host RAM less the {:.1} GB host \
+                     margin, the {:.1} GB host baseline, {aux_host:.1} GB of aux and the \
+                     {gtt_spill_gb:.1} GB a full GPU pool takes from host RAM beyond its \
+                     dedicated VRAM leaves nothing. Lower `budget`, or set `on_host_overflow` \
+                     to \"warn\"",
+                    host.total,
+                    policy.host_margin,
+                    host.baseline
+                );
+            }
+            pools.insert("ram".to_string(), ram);
             (Some(host_ceiling), None)
         }
         (Ok(_), OnHostOverflow::Warn) => (
@@ -301,6 +325,7 @@ pub fn plan_capacity(resolved: Resolved, policy: &Policy, ids: &[String]) -> Res
         aux: aux.iter().map(|model| model.id.clone()).collect(),
         aux_gpu_gb: aux_gpu,
         aux_host_gb: aux_host,
+        gtt_spill_gb,
         alone,
         warnings,
         unconfirmed: if excluded_unconfirmed { dropped_unconfirmed } else { unconfirmed },
@@ -343,6 +368,11 @@ pub fn render_router(plan: &CapacityPlan) -> String {
     ));
     if let Some(reason) = &plan.host_skipped {
         lines.push(format!("  # no ram pool: {reason}"));
+    } else if plan.gtt_spill_gb > 0.0 && plan.pools.contains_key("ram") {
+        lines.push(format!(
+            "  # ram holds back {:.1} GB: what a full gpu pool takes from host RAM beyond dedicated VRAM",
+            plan.gtt_spill_gb
+        ));
     }
     for warning in &plan.warnings {
         lines.push(format!("  # WARNING: {warning}"));
@@ -415,6 +445,7 @@ mod tests {
             footprints,
             budget: 111.5,
             baseline: 0.0,
+            vram_total: None,
             host: Ok(HostBudget { baseline: 4.0, total: 64.0 }),
             unmeasured: Vec::new(),
             unconfirmed: Vec::new(),
@@ -500,6 +531,30 @@ mod tests {
         .unwrap();
         assert!(!plan.pools.contains_key("ram"), "warn reports rather than decides");
         assert!(plan.host_skipped.is_some());
+    }
+
+    /// On an APU the GPU pool spans dedicated VRAM and GTT, and GTT is host RAM. A
+    /// combination over the VRAM line takes host RAM that no solo host reading holds,
+    /// so the `ram` pool gives that much up front (seen on a 96 GB carve-out with
+    /// 15.5 GB of GTT, where a full gpu pool spilled about 11 GB into host RAM).
+    #[test]
+    fn the_ram_pool_gives_up_what_the_gpu_pool_spills_past_vram() {
+        let policy = Policy { on_host_overflow: OnHostOverflow::Exclude, ..Policy::default() };
+        let footprints = vec![footprint("nano", ModelType::Llm, 10.0, 1.0)];
+        let plain = plan_capacity(resolved(footprints.clone()), &policy, &ids(&["nano"])).unwrap();
+        let mut apu = resolved(footprints);
+        apu.vram_total = Some(96.0);
+        let apu = plan_capacity(apu, &policy, &ids(&["nano"])).unwrap();
+        // ceiling 111.5 - 4 = 107.5, so 11.5 GB of a full pool lands in host RAM.
+        assert!((apu.gtt_spill_gb - 11.5).abs() < 1e-9);
+        assert_eq!(plain.pools["ram"] - apu.pools["ram"], (11.5_f64 * 1024.0) as i64);
+        assert!(render_router(&apu).contains("ram holds back 11.5 GB"));
+
+        // A budget that never reaches past VRAM spills nothing.
+        let mut small = resolved(vec![footprint("nano", ModelType::Llm, 10.0, 1.0)]);
+        small.budget = 90.0;
+        small.vram_total = Some(96.0);
+        assert_eq!(plan_capacity(small, &policy, &ids(&["nano"])).unwrap().gtt_spill_gb, 0.0);
     }
 
     #[test]

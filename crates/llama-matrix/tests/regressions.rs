@@ -377,3 +377,64 @@ fn a_gufo_prompt_cache_is_costed_from_its_own_flag() {
     let preview = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     assert!(preview.contains("ram: 43520"), "{preview}");
 }
+
+/// A 1.25-era `[types]` entry typed two Gufo servers (`gufo serve decision`, `gufo
+/// serve tts`) as `tts-proxy`, so the capacity plan charged each `ram: 0, models: 0`
+/// although llama-swap runs both as real processes. Nothing said so; it surfaced only
+/// when someone compared the plan to the box.
+///
+/// Observed on a live roster under 2.0.0.
+#[test]
+fn a_real_server_typed_as_a_proxy_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    crowded_roster(dir.path(), 2, false);
+    let tts_cmd = "gufo serve tts -i 127.0.0.1 -p 9040 -m /models/tts";
+    let config = fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    fs::write(dir.path().join("config.yaml"), format!("{config}  \"voice\":\n    cmd: \"{tts_cmd}\"\n"))
+        .unwrap();
+    let toml = fs::read_to_string(dir.path().join("llama-matrix.toml")).unwrap();
+    fs::write(
+        dir.path().join("llama-matrix.toml"),
+        format!("{}\n[types]\n\"voice\" = \"tts-proxy\"\n", toml.replace("router = \"matrix\"\n", "")),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("measurements/voice.json"),
+        r#"{"type":"tts-proxy","measurements":{"manual":{"status":"ok","d_total":7.5}}}"#,
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("llama-matrix")
+        .unwrap()
+        .current_dir(dir.path())
+        .arg("build")
+        .assert()
+        .success();
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("`voice` is typed `tts-proxy`"), "{stderr}");
+}
+
+/// `build --apply --no-verify` said "could not fully verify the reload" on every apply
+/// after the first, although verifying was what the flag had switched off.
+///
+/// Observed under 2.0.0, applying capacity, then matrix, then capacity to a copy.
+#[test]
+fn no_verify_never_warns_that_it_could_not_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    crowded_roster(dir.path(), 2, false);
+    fs::write(
+        dir.path().join("llama-matrix.toml"),
+        "budget = 100.0\nmargin = 4.0\nendpoint = \"http://127.0.0.1:59999\"\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let output = Command::cargo_bin("llama-matrix")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(["build", "--apply", "--no-verify"])
+            .assert()
+            .success();
+        let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
+        assert!(!stderr.contains("could not fully verify"), "{stderr}");
+    }
+}

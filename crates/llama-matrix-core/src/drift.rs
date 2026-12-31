@@ -45,6 +45,29 @@ pub fn live_entries(config_text: &str) -> Result<BTreeMap<String, String>> {
     Ok(entries)
 }
 
+/// Models the live config runs under the capacity router with no `capacities`.
+/// llama-swap charges an omitted usage as zero, so such a model (typically one added
+/// after the last apply) loads beside anything, and `-validate` accepts it. Empty
+/// when the live router is not capacity.
+pub fn uncharged(config_text: &str) -> Result<Vec<String>> {
+    let config: Value = serde_yaml::from_str(config_text).context("parsing the llama-swap config")?;
+    let router = config.get("routing").and_then(|routing| routing.get("router"));
+    if router.and_then(|router| router.get("use")).and_then(Value::as_str) != Some("capacity") {
+        return Ok(Vec::new());
+    }
+    Ok(config
+        .get("models")
+        .and_then(Value::as_mapping)
+        .map(|models| {
+            models
+                .iter()
+                .filter(|(_, stanza)| stanza.get("capacities").is_none())
+                .map(|(id, _)| scalar(id))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// The entries a fresh build would write: the `router:` subtree text and each
 /// model's generated lines.
 pub fn fresh_entries(
@@ -138,6 +161,14 @@ mod tests {
         assert_eq!(found[0].live.as_deref(), Some("10"));
         assert_eq!(found[0].fresh.as_deref(), Some("12"));
         assert_eq!(found[1].live, None);
+    }
+
+    #[test]
+    fn a_model_without_capacities_under_the_capacity_router_is_uncharged() {
+        let config = "models:\n  a:\n    cmd: x\n    capacities: {gpu: 1}\n  b:\n    cmd: y\n\
+                      routing:\n  router:\n    use: capacity\n";
+        assert_eq!(uncharged(config).unwrap(), ["b"]);
+        assert!(uncharged(&config.replace("use: capacity", "use: matrix")).unwrap().is_empty());
     }
 
     #[test]

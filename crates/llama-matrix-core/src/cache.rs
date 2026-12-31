@@ -49,6 +49,11 @@ pub struct BoxMeta {
     /// Physical pool total in GB at sweep time (build may override via budget).
     #[serde(default)]
     pub detected_total: Option<f64>,
+    /// Dedicated VRAM in GB, on a device whose pool also spans GTT (host RAM the GPU
+    /// maps): the part of `detected_total` that is not host RAM. `None` where the
+    /// pool has no such split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_total: Option<f64>,
     /// Host RAM total in GB, as distinct from the GPU pool even on a box where both
     /// are carved out of the same chips. `None` where the box cannot report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

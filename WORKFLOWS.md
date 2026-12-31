@@ -180,15 +180,24 @@ legacy top-level `matrix.*`), ignores comments, and lists every entry that diffe
 
 ```
 warning: drift: 5 entries differ from a fresh build; run `llama-matrix build --apply`
+  models: 5 changed across 5 stanza(s)
     models.mistral-5-95b-a7b-nano-q4kxl.evict_cost: 30 -> 31
     models.muse-glimmer-1.5-30b-iq4xs.evict_cost: 30 -> 31
     ...
 ```
 
+A count per section (`routing.router`, `models`, `legacy matrix`) comes first. Then
 `path: live -> fresh` is a changed value, `+ path: fresh` an entry the build adds,
-`- path: live` one it removes. Human output shows the first 40; `--json` lists them all
-as `{in_sync, router, has_routing, legacy_matrix, changes: [{path, live, fresh}],
-excluded, unconfirmed}`. `drift` exits 0 either way, so a script gates on `in_sync`.
+`- path: live` one it removes; additions and changes are listed before legacy
+removals. Human output shows the first 40; `--json` lists them all as `{in_sync,
+router, has_routing, legacy_matrix, changes: [{path, live, fresh}], uncharged,
+excluded, unconfirmed}`. `drift` exits 0 whether or not it is in sync; `drift --check`
+exits 2 when it is not (1 stays an error), so a script needs no parsing.
+
+**A model with no `capacities`.** llama-swap reads an omitted usage as zero, and its
+`-validate` accepts the stanza, so a model added to `config.yaml` after the last apply
+loads beside anything under the capacity router. `drift` names every such model first
+(`uncharged` in `--json`) and reports drift. Measure it and apply.
 
 Drift appears after a re-measure, a policy edit, or a hand edit of the generated lines.
 It is read-only; `build --apply` brings the config back in line.
@@ -207,12 +216,14 @@ write that adds `routing.router`.
    v244 to v266, set `router = "matrix"` first: the same matrix, written under
    `routing.router`.
 2. **Look first.** `llama-matrix drift` says the live config carries a legacy top-level
-   `matrix:` and lists what the apply changes: every `matrix.*` entry as `-`, every
-   generated `routing.router.*` and `models.<id>.*` entry as `+`. `build` shows the
-   router it would write.
+   `matrix:` and counts what the apply changes per section (for example `routing.router:
+   12 added`, `models: 36 added across 18 stanza(s)`, `legacy matrix: 95 removed`), then
+   lists the additions before the `matrix.*` removals. `build` shows the router it would
+   write.
 3. **Apply.** `llama-matrix build --apply`. It reports the removal:
    `removed the legacy top-level `matrix:` (llama-swap refuses it beside `routing.router`)`.
-   `config.yaml.pre-matrix.bak` holds the 1.x config.
+   `config.yaml.pre-matrix.bak` holds the 1.x config until the next apply replaces it,
+   so commit or copy it before applying again.
 4. **Confirm.** `llama-matrix drift` reports in sync. llama-swap's log shows the reload
    accepted and, under capacity, a `capacity: model=...` line at the next eviction
    (Loop 9). Then `llama-matrix validate`.
@@ -446,7 +457,9 @@ The weights-on-disk floor check does not apply to Gufo's non-llm tasks.
 
 A Gufo LLM's prompt cache is `--cache-ram-bytes`: `off` is 0, `0` is Gufo's automatic
 size, assumed at its 32 GiB cap. Gufo's task servers hold none. State the size per entry
-to keep the host plan exact.
+to keep the host plan exact. On a small host this matters: a model charged a 32 GiB
+cache can be larger than the whole `ram` pool, and then it runs alone, with the warning
+naming the pool rather than the flag.
 
 ---
 
@@ -502,7 +515,7 @@ llama-matrix setup --config "$CFG" --endpoint "$EP" --json
 llama-matrix measure --json             # inspect: any failed or unconfirmed models?
 llama-matrix build --json               # inspect: warnings? anything alone?
 llama-matrix build --apply --json       # check applied, verified, removed_legacy
-llama-matrix drift --json               # gate on in_sync
+llama-matrix drift --check --json       # exit 2 when not in sync; `uncharged` lists models charged nothing
 llama-matrix validate --json            # inspect: `error` positive and > margin?
 ```
 

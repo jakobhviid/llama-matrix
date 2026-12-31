@@ -1,6 +1,6 @@
 [package]
 name = "llama-matrix"
-description = "Measure llama-swap model memory footprints and generate a co-residency matrix so as many models run concurrently as physically fit — without exceeding VRAM."
+description = "Measure llama-swap model memory footprints and plan its routing so as many models run concurrently as physically fit, without exceeding VRAM."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
