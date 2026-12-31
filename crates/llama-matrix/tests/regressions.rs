@@ -173,3 +173,126 @@ fn a_hand_set_proxy_does_not_warn_as_unconfirmed_forever() {
     );
     assert!(block.contains("tts-1"), "the proxy is still in the matrix:\n{block}");
 }
+
+/// The roster from issue #5: one large LLM, an aux model, and six image models on a
+/// 107.5 GB ceiling, measured as observed. `group` declares the image models as one
+/// `[groups]` entry.
+fn llm_beside_images(dir: &Path, group: bool) {
+    let llm_cmd = "/app/llama-server -m /models/chat.gguf -c 4096";
+    let aux_cmd = "/app/llama-server -m /models/e.gguf --embedding -c 8192";
+    let image_cmd = |id: &str| format!("/opt/sdcpp/bin/sd-server --diffusion-model /sd/{id}.gguf");
+    let images = [
+        ("img643", 6.43),
+        ("img734", 7.34),
+        ("img798", 7.98),
+        ("img853", 8.53),
+        ("img877", 8.77),
+        ("img2115", 21.15),
+    ];
+
+    let mut config = format!(
+        "models:\n  \"chat\":\n    cmd: \"{llm_cmd}\"\n  \"embed\":\n    cmd: \"{aux_cmd}\"\n"
+    );
+    for (id, _) in images {
+        config.push_str(&format!("  \"{id}\":\n    cmd: \"{}\"\n", image_cmd(id)));
+    }
+    fs::write(dir.join("config.yaml"), config).unwrap();
+    let mut policy = String::from("budget = 111.5\nmargin = 4.0\n");
+    if group {
+        let members: Vec<String> = images.iter().map(|(id, _)| format!("\"{id}\"")).collect();
+        policy.push_str(&format!("\n[groups]\nimages = [{}]\n", members.join(", ")));
+    }
+    fs::write(dir.join("llama-matrix.toml"), policy).unwrap();
+
+    let measurements = dir.join("measurements");
+    fs::create_dir_all(&measurements).unwrap();
+    fs::write(measurements.join("_box.json"), r#"{"baseline":0.0,"detected_total":128.0}"#)
+        .unwrap();
+    let record = |kind: &str, file: &str, cmd: &str, gb: f64| {
+        format!(
+            r#"{{"type":"{kind}","file":"{file}","measurements":{{"{}":{{"status":"ok","d_total":{gb},"allocation_confirmed":true}}}}}}"#,
+            param_hash(cmd)
+        )
+    };
+    fs::write(measurements.join("chat.json"), record("llm", "/models/chat.gguf", llm_cmd, 87.25))
+        .unwrap();
+    fs::write(measurements.join("embed.json"), record("embed", "/models/e.gguf", aux_cmd, 1.9))
+        .unwrap();
+    for (id, gb) in images {
+        fs::write(
+            measurements.join(format!("{id}.json")),
+            record("image", &format!("/sd/{id}.gguf"), &image_cmd(id), gb),
+        )
+        .unwrap();
+    }
+}
+
+/// The `matrix:` set lines `build` prints for this directory.
+fn built_sets(dir: &Path) -> Vec<String> {
+    let output = Command::cargo_bin("llama-matrix")
+        .unwrap()
+        .current_dir(dir)
+        .arg("build")
+        .assert()
+        .success();
+    String::from_utf8(output.get_output().stdout.clone())
+        .unwrap()
+        .lines()
+        .filter(|line| line.trim_start().split(':').nth(1).is_some_and(|rest| rest.trim_start().starts_with('"')))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Does some declared set put `a` and `b` in memory together? They must be named in
+/// different `&` terms of the set's expression: two members of one `(x | y)`
+/// alternation are one or the other, never both.
+fn declares_together(sets: &[String], a: &str, b: &str) -> bool {
+    sets.iter().any(|line| {
+        let expr = line.split('#').next().unwrap_or("");
+        let expr = expr.split_once(':').map_or("", |(_, expr)| expr);
+        let term_naming = |id: &str| {
+            expr.split('&').position(|term| {
+                term.split(|c: char| c.is_whitespace() || matches!(c, '|' | '(' | ')' | '"'))
+                    .any(|token| token == id)
+            })
+        };
+        matches!((term_naming(a), term_naming(b)), (Some(x), Some(y)) if x != y)
+    })
+}
+
+/// With no image group, an LLM got one image set filled smallest first: `chat` with
+/// the two smallest images, 13.8 GB of its 18.35 GB headroom. Every other image fits
+/// beside it on its own, and was never declared with it, so a request for the
+/// deployment's default image model (8.77 GB) evicted the most-used LLM.
+///
+/// Observed on a live roster, reported as issue #5.
+#[test]
+fn every_image_that_fits_beside_an_llm_is_declared_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    llm_beside_images(dir.path(), false);
+    let sets = built_sets(dir.path());
+    for image in ["img643", "img734", "img798", "img853", "img877"] {
+        assert!(declares_together(&sets, "chat", image), "chat & {image} fits but is not declared:\n{}", sets.join("\n"));
+    }
+    assert!(!declares_together(&sets, "chat", "img2115"), "21.15 GB does not fit beside chat");
+    // Two of the five always fit together (largest pair 17.3 GB), three never do.
+    assert!(declares_together(&sets, "img853", "img877"));
+}
+
+/// With the images in one `[groups]` entry, the group was a single slot sized by its
+/// largest member, 21.15 GB. That does not fit beside `chat`, so `chat` got no image
+/// pairing at all, although each of the five smaller members fits on its own.
+///
+/// Observed on a live roster, reported as issue #5.
+#[test]
+fn a_group_too_large_beside_an_llm_narrows_to_the_members_that_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    llm_beside_images(dir.path(), true);
+    let sets = built_sets(dir.path());
+    for image in ["img643", "img734", "img798", "img853", "img877"] {
+        assert!(declares_together(&sets, "chat", image), "chat & {image} fits but is not declared:\n{}", sets.join("\n"));
+    }
+    assert!(!declares_together(&sets, "chat", "img2115"), "21.15 GB does not fit beside chat");
+    // Still one image at a time: no set holds two members of the group.
+    assert!(!declares_together(&sets, "img853", "img877"), "{}", sets.join("\n"));
+}

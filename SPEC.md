@@ -428,9 +428,9 @@ capped at 1000 combinations per expression** - the product of that expression's
 
 | `g_<name>` helper | `(q4 \| q6 \| q8)` | a logical model's quant alternatives (`\|`), referenced by `+g_<name>` - emitted **only** for a model with more than one variant |
 | `images` | `img1 & img2 & +aux` | all image models co-resident (`&`), any subset valid |
-| `pack<N>` | `single-a & +g_multi-b & img1 & +aux` | a maximal fitting combination of logical models, plus any images that fit in what they leave |
-| `llmimg_<id>` | `+g_a & img1 & img2 & +aux` | one logical model + the largest fitting image subset |
-| `heavy_<id>` | `(q4 \| q6) & img1 & +aux` | a heavy unit alone + any images that still fit |
+| `pack<N>`, `pack<N>_<k>` | `single-a & +g_multi-b & img1 & +aux` | a maximal fitting combination of logical models, plus one maximal choice of the images that fit in what they leave; `_<k>` numbers the further choices |
+| `llmimg_<id>`, `llmimg_<id>_<k>` | `+g_a & img1 & (img2 \| img3) & +aux` | one logical model + one maximal fitting image choice |
+| `heavy_<id>`, `heavy_<id>_<k>` | `(q4 \| q6) & img1 & +aux` | a heavy unit alone + one maximal choice of the images that still fit |
 
 **Reference rules:** a logical model with a single variant is referenced by its
 **bare id** (`chat-a`); one with multiple variants gets a `g_<name>` helper set

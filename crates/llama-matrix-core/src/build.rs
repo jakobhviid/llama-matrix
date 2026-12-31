@@ -899,6 +899,202 @@ fn enumerate_maximal_packs(
     true
 }
 
+/// Ceiling on the image choices declared beside one LLM set. A real roster has a
+/// handful; past this many the rest are dropped with a warning, which is a safe
+/// under-declaration.
+const MAX_IMAGE_CHOICES: usize = 64;
+
+/// Work budget for one image-choice enumeration, for the same reason as
+/// [`ENUM_NODE_BUDGET`].
+const IMAGE_NODE_BUDGET: usize = 200_000;
+
+/// One way an image unit can be resident: the whole unit, or, for an alternation,
+/// only its members up to some size.
+#[derive(Debug, Clone)]
+struct ImageOption {
+    unit: Unit,
+    /// How a set names it: the unit's own reference (`+g_<key>` or a bare id) when
+    /// whole, else the narrowed alternation inline.
+    reference: String,
+}
+
+/// An image unit's options, smallest first. A single model has one. An alternation
+/// has one per distinct member size: the members up to that size, the last being the
+/// whole unit under its own `reference`.
+fn image_unit_options(
+    unit: &Unit,
+    image_models: &[&ModelFootprint],
+    reference: String,
+) -> Vec<ImageOption> {
+    let mut members: Vec<&ModelFootprint> = unit
+        .ids
+        .iter()
+        .filter_map(|id| image_models.iter().copied().find(|model| &model.id == id))
+        .collect();
+    if unit.ids.len() == 1 || members.len() != unit.ids.len() {
+        return vec![ImageOption { unit: unit.clone(), reference }];
+    }
+    members.sort_by(|left, right| {
+        left.d_total.partial_cmp(&right.d_total).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut options = Vec::new();
+    for count in 1..members.len() {
+        if members[count].d_total <= members[count - 1].d_total {
+            continue;
+        }
+        // Largest first, so the member a host check takes for the alternation (its
+        // first) is the one that sized it.
+        let prefix: Vec<&ModelFootprint> = members[..count].iter().rev().copied().collect();
+        let narrowed = Unit {
+            key: unit.key.clone(),
+            ids: prefix.iter().map(|model| model.id.clone()).collect(),
+            size: prefix[0].d_total,
+            host_size: prefix
+                .iter()
+                .map(|model| model.host_gb)
+                .try_fold(0.0_f64, |largest, host| Some(largest.max(host?))),
+            cache_gb: prefix.iter().map(|model| model.cache_gb).fold(0.0_f64, f64::max),
+            slots: usize::from(prefix.iter().any(|model| model.occupies_slot)),
+            cache_slots: usize::from(prefix.iter().any(|model| model.holds_cache)),
+        };
+        let reference = narrowed.expr();
+        options.push(ImageOption { unit: narrowed, reference });
+    }
+    options.push(ImageOption { unit: unit.clone(), reference });
+    options
+}
+
+/// Every **maximal** choice of image options within `free` GB and `room` slots: at
+/// most one option per image unit, such that no further unit can be added and no
+/// chosen alternation widened to its next size. Ordered by image count, then total
+/// size (quantised as packs are), then the references, so names stay stable across a
+/// re-measure. When nothing fits, the one choice is the empty one.
+///
+/// The second value is `true` when the enumeration stopped at [`MAX_IMAGE_CHOICES`]
+/// or its node budget; the choices returned are still valid.
+fn maximal_image_choices(
+    options: &[Vec<ImageOption>],
+    free: f64,
+    room: Slots,
+) -> (Vec<Vec<&ImageOption>>, bool) {
+    fn fits(chosen: &[Option<usize>], options: &[Vec<ImageOption>], free: f64, room: Slots) -> bool {
+        let mut total = 0.0;
+        let mut spent = Slots::none();
+        for (unit, choice) in chosen.iter().enumerate() {
+            if let Some(option) = choice {
+                let option = &options[unit][*option];
+                total += option.unit.size;
+                spent = spent.plus(&option.unit);
+            }
+        }
+        total <= free && room.admits(spent)
+    }
+
+    fn walk(
+        unit: usize,
+        chosen: &mut Vec<Option<usize>>,
+        options: &[Vec<ImageOption>],
+        free: f64,
+        room: Slots,
+        budget: &mut usize,
+        results: &mut Vec<Vec<Option<usize>>>,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if unit == options.len() {
+            let maximal = (0..options.len()).all(|other| {
+                let mut grown = chosen.clone();
+                grown[other] = match chosen[other] {
+                    None => Some(0),
+                    Some(option) if option + 1 < options[other].len() => Some(option + 1),
+                    Some(_) => return true,
+                };
+                !fits(&grown, options, free, room)
+            });
+            if maximal {
+                results.push(chosen.clone());
+            }
+            return true;
+        }
+        for choice in std::iter::once(None).chain((0..options[unit].len()).map(Some)) {
+            chosen.push(choice);
+            let completed =
+                !fits(chosen, options, free, room) || walk(unit + 1, chosen, options, free, room, budget, results);
+            chosen.pop();
+            if !completed {
+                return false;
+            }
+        }
+        true
+    }
+
+    let mut results = Vec::new();
+    let mut budget = IMAGE_NODE_BUDGET;
+    let completed = walk(0, &mut Vec::new(), options, free, room, &mut budget, &mut results);
+    let mut choices: Vec<Vec<&ImageOption>> = results
+        .iter()
+        .map(|chosen| {
+            chosen
+                .iter()
+                .enumerate()
+                .filter_map(|(unit, choice)| choice.map(|option| &options[unit][option]))
+                .collect()
+        })
+        .collect();
+    let quantised = |choice: &Vec<&ImageOption>| (riding_size(choice) * 10.0).round() as i64;
+    let references =
+        |choice: &Vec<&ImageOption>| choice.iter().map(|option| option.reference.clone()).collect::<Vec<_>>();
+    choices.sort_by(|left, right| {
+        right
+            .len()
+            .cmp(&left.len())
+            .then_with(|| quantised(right).cmp(&quantised(left)))
+            .then_with(|| references(left).cmp(&references(right)))
+    });
+    let truncated = !completed || choices.len() > MAX_IMAGE_CHOICES;
+    choices.truncate(MAX_IMAGE_CHOICES);
+    if choices.is_empty() {
+        choices.push(Vec::new());
+    }
+    (choices, truncated)
+}
+
+/// The name of a set's `choice`-th image variant: the base name for the first, then
+/// `<base>_2`, `<base>_3`, ...
+fn choice_name(base: &str, choice: usize) -> String {
+    if choice == 0 {
+        base.to_string()
+    } else {
+        format!("{base}_{}", choice + 1)
+    }
+}
+
+fn riding_suffix(riding: &[&ImageOption]) -> String {
+    riding.iter().map(|option| format!(" & {}", option.reference)).collect()
+}
+
+fn riding_size(riding: &[&ImageOption]) -> f64 {
+    riding.iter().map(|option| option.unit.size).sum()
+}
+
+fn riding_host(riding: &[&ImageOption]) -> f64 {
+    riding.iter().map(|option| option.unit.host_size.unwrap_or(0.0)).sum()
+}
+
+fn riding_cache_gb(riding: &[&ImageOption]) -> f64 {
+    riding.iter().map(|option| option.unit.cache_gb).sum()
+}
+
+fn riding_cache_slots(riding: &[&ImageOption]) -> usize {
+    riding.iter().map(|option| option.unit.cache_slots).sum()
+}
+
+fn riding_fanout(riding: &[&ImageOption]) -> usize {
+    riding.iter().map(|option| option.unit.fanout()).product()
+}
+
 /// Build the plan. Returns an error only if the fit invariant is violated (a bug)
 /// or an overflow can't be resolved under `on_overflow = error`.
 pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
@@ -1072,27 +1268,6 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
             .then_with(|| pack_members(left).cmp(&pack_members(right)))
     });
 
-    // ---- images that fit beside a unit (largest subset, smallest-first) ----
-    let mut images_by_size: Vec<&Unit> = image_units.iter().collect();
-    images_by_size
-        .sort_by(|left, right| left.size.partial_cmp(&right.size).unwrap_or(std::cmp::Ordering::Equal));
-    // Smallest first, within whatever GB and slot budget is left. An alternation
-    // costs one slot however many members it names, which is the point of grouping.
-    let images_fitting = |free: f64, room: Slots| -> Vec<&Unit> {
-        let mut chosen: Vec<&Unit> = Vec::new();
-        let mut total = 0.0;
-        let mut spent = Slots::none();
-        for image in &images_by_size {
-            let next = spent.plus(image);
-            if total + image.size <= free && room.admits(next) {
-                chosen.push(image);
-                total += image.size;
-                spent = next;
-            }
-        }
-        chosen
-    };
-
     // A set's host cost, or `None` when the host is not being checked: the floor the
     // box holds anyway, plus each resident model's own host cost.
     let host_footprint = |members: f64| -> Option<f64> {
@@ -1108,8 +1283,33 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
         }
     };
 
+    // ---- the image choices that fit beside a unit ----
+    //
+    // Every image unit can be resident as a whole, and an alternation can also be
+    // resident *narrowed* to its members up to some size: a group sized by one large
+    // member would otherwise keep every other member out of a set the large one does
+    // not fit in. Beside each LLM pack the builder then declares every maximal choice
+    // of those options that fits, since llama-swap treats any subset of a declared set
+    // as valid and the maximal choices are therefore all it needs to be told.
+    let image_options: Vec<Vec<ImageOption>> = image_units
+        .iter()
+        .map(|unit| image_unit_options(unit, &image_models, unit_reference(unit)))
+        .collect();
+    let image_choices_truncated = std::cell::Cell::new(false);
+    let image_choices = |free: f64, room: Slots| -> Vec<Vec<&ImageOption>> {
+        let (choices, truncated) = maximal_image_choices(&image_options, free, room);
+        if truncated {
+            image_choices_truncated.set(true);
+        }
+        choices
+    };
+
     // ---- emit ----
     let mut sets: Vec<EmittedSet> = Vec::new();
+    // The LLM pack or heavy unit each emitted set declares, by set name: one pack
+    // with several image choices is several sets, and still one pack.
+    let mut pack_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut heavy_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
 
     // Enumeration overflow → fail over via the SAME `on_overflow` knob as the
@@ -1176,137 +1376,100 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
     // The whole image pool, as far as the caps allow. A grouped pool is one
     // alternation and therefore one slot, which is what makes "one diffusion server
     // at a time" expressible.
-    let whole_pool = images_fitting(f64::INFINITY, slot_cap.minus(aux_slots));
+    let whole_pool = image_choices(f64::INFINITY, slot_cap.minus(aux_slots))
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     if !whole_pool.is_empty() {
         let images_joined = whole_pool
             .iter()
-            .map(|unit| unit_reference(unit))
+            .map(|option| option.reference.clone())
             .collect::<Vec<_>>()
             .join(" & ");
-        let expr = format!("{images_joined}{aux_ref}");
-        let footprint: f64 =
-            baseline + aux_cost + whole_pool.iter().map(|unit| unit.size).sum::<f64>();
         sets.push(EmittedSet {
             name: "images".to_string(),
-            expr,
+            expr: format!("{images_joined}{aux_ref}"),
             comment: "any image subset + aux".to_string(),
-            footprint,
-            host_footprint: host_footprint(
-                aux_host + whole_pool.iter().map(|unit| unit.host_size.unwrap_or(0.0)).sum::<f64>(),
-            ),
-            host_cache_gb: aux_cache_gb
-                + whole_pool.iter().map(|unit| unit.cache_gb).sum::<f64>(),
-            host_cache_holders: aux_cache_holders
-                + whole_pool.iter().map(|unit| unit.cache_slots).sum::<usize>(),
-            fanout: whole_pool.iter().map(|unit| unit.fanout()).product(),
+            footprint: baseline + aux_cost + riding_size(&whole_pool),
+            host_footprint: host_footprint(aux_host + riding_host(&whole_pool)),
+            host_cache_gb: aux_cache_gb + riding_cache_gb(&whole_pool),
+            host_cache_holders: aux_cache_holders + riding_cache_slots(&whole_pool),
+            fanout: riding_fanout(&whole_pool),
         });
     }
 
-
-    // packs, each carrying whatever images still fit beside it
+    // packs, each declared with every maximal image choice that fits beside it
     //
     // A pack is maximal in *LLM units*, which does not mean the ceiling is full: a
-    // pack of two 20 GB models on a 100 GB box has room for an image server, and
-    // until this the matrix declared no combination that held both. Because
+    // pack of two 20 GB models on a 100 GB box has room for an image server. Because
     // llama-swap treats any subset of a declared set as valid, the images go into
     // the pack's own expression rather than into a set of their own: declaring
-    // `a & b & img` licenses `a & b` too, so this costs no extra sets and no extra
-    // fan-out (an image is a single id, never an alternative group).
+    // `a & b & img` licenses `a & b` too. A pack with room for several different
+    // image choices gets one set per choice, `pack<N>` for the first and
+    // `pack<N>_<k>` for the rest.
     //
-    // Deliberately the cheap version of the general problem. The images take the
-    // headroom the LLM knapsack left, smallest first; they are not knapsacked
+    // The images take the headroom the LLM knapsack left; they are not knapsacked
     // jointly with the LLM units, so this will not trade an LLM away to fit two
-    // images. That trade needs the union enumeration on the roadmap; this captures
-    // the case it exists for at no cost.
+    // images. That trade is the union enumeration on the roadmap.
     for (position, pack) in packs.iter().enumerate() {
         let unit_indices: Vec<usize> = pack.iter().map(|&light_position| light_indices[light_position]).collect();
         let references: Vec<String> = unit_indices.iter().map(|&index| unit_reference(&units[index])).collect();
         let members_total: f64 = unit_indices.iter().map(|&index| units[index].size).sum();
         let members_host: f64 =
             unit_indices.iter().map(|&index| units[index].host_size.unwrap_or(0.0)).sum();
+        let members_cache_gb: f64 = unit_indices.iter().map(|&index| units[index].cache_gb).sum();
+        let members_cache_slots: usize =
+            unit_indices.iter().map(|&index| units[index].cache_slots).sum();
+        let members_fanout: usize = unit_indices.iter().map(|&index| units[index].fanout()).product();
         let members_slots = unit_indices
             .iter()
             .fold(aux_slots, |spent, &index| spent.plus(&units[index]));
-        let riding = images_fitting(
+        let names: Vec<&str> = unit_indices.iter().map(|&index| units[index].key.as_str()).collect();
+        let choices = image_choices(
             ceiling - baseline - members_total - aux_cost,
             slot_cap.minus(members_slots),
         );
-        let images_suffix = riding
-            .iter()
-            .map(|unit| format!(" & {}", unit_reference(unit)))
-            .collect::<Vec<_>>()
-            .concat();
-        let expr = format!("{}{images_suffix}{aux_ref}", references.join(" & "));
-        let images_total: f64 = riding.iter().map(|unit| unit.size).sum();
-        let fanout: usize = unit_indices
-            .iter()
-            .map(|&index| units[index].fanout())
-            .chain(riding.iter().map(|unit| unit.fanout()))
-            .product();
-        let names: Vec<&str> = unit_indices.iter().map(|&index| units[index].key.as_str()).collect();
-        let footprint = baseline + members_total + aux_cost + images_total;
-        let images_note = match riding.len() {
-            0 => String::new(),
-            count => format!(" + {count} imgs"),
-        };
-        sets.push(EmittedSet {
-            name: format!("pack{}", position + 1),
-            expr,
-            comment: format!("{footprint:.1} GB: {}{images_note}", names.join("+")),
-            footprint,
-            host_footprint: host_footprint(
-                members_host
-                    + aux_host
-                    + riding.iter().map(|unit| unit.host_size.unwrap_or(0.0)).sum::<f64>(),
-            ),
-            host_cache_gb: unit_indices
-                .iter()
-                .map(|&index| units[index].cache_gb)
-                .sum::<f64>()
-                + aux_cache_gb
-                + riding.iter().map(|unit| unit.cache_gb).sum::<f64>(),
-            host_cache_holders: unit_indices
-                .iter()
-                .map(|&index| units[index].cache_slots)
-                .sum::<usize>()
-                + aux_cache_holders
-                + riding.iter().map(|unit| unit.cache_slots).sum::<usize>(),
-            fanout,
-        });
+        for (choice, riding) in choices.iter().enumerate() {
+            let expr = format!("{}{}{aux_ref}", references.join(" & "), riding_suffix(riding));
+            let footprint = baseline + members_total + aux_cost + riding_size(riding);
+            let images_note = match riding.len() {
+                0 => String::new(),
+                count => format!(" + {count} imgs"),
+            };
+            let base = format!("pack{}", position + 1);
+            pack_of.insert(choice_name(&base, choice), base.clone());
+            sets.push(EmittedSet {
+                name: choice_name(&base, choice),
+                expr,
+                comment: format!("{footprint:.1} GB: {}{images_note}", names.join("+")),
+                footprint,
+                host_footprint: host_footprint(members_host + aux_host + riding_host(riding)),
+                host_cache_gb: members_cache_gb + aux_cache_gb + riding_cache_gb(riding),
+                host_cache_holders: members_cache_slots
+                    + aux_cache_holders
+                    + riding_cache_slots(riding),
+                fanout: members_fanout * riding_fanout(riding),
+            });
+        }
     }
 
-    // one light unit + the images that fit beside it
+    // one light unit + each maximal image choice that fits beside it
     for &index in &light_indices {
         let unit = &units[index];
         let free = ceiling - baseline - unit.size - aux_cost;
-        let fitting = images_fitting(free, slot_cap.minus(aux_slots.plus(unit)));
-        if !fitting.is_empty() {
-            let images_expr = fitting
-                .iter()
-                .map(|image| unit_reference(image))
-                .collect::<Vec<_>>()
-                .join(" & ");
-            let expr = format!("{} & {}{aux_ref}", unit_reference(unit), images_expr);
-            let footprint =
-                baseline + unit.size + aux_cost + fitting.iter().map(|image| image.size).sum::<f64>();
+        let choices = image_choices(free, slot_cap.minus(aux_slots.plus(unit)));
+        for (choice, riding) in choices.iter().filter(|riding| !riding.is_empty()).enumerate() {
             sets.push(EmittedSet {
-                name: format!("llmimg_{}", unit.key),
-                expr,
-                comment: format!("{} + {} imgs", unit.key, fitting.len()),
-                footprint,
+                name: choice_name(&format!("llmimg_{}", unit.key), choice),
+                expr: format!("{}{}{aux_ref}", unit_reference(unit), riding_suffix(riding)),
+                comment: format!("{} + {} imgs", unit.key, riding.len()),
+                footprint: baseline + unit.size + aux_cost + riding_size(riding),
                 host_footprint: host_footprint(
-                    unit.host_size.unwrap_or(0.0)
-                        + aux_host
-                        + fitting.iter().map(|image| image.host_size.unwrap_or(0.0)).sum::<f64>(),
+                    unit.host_size.unwrap_or(0.0) + aux_host + riding_host(riding),
                 ),
-                host_cache_gb: unit.cache_gb
-                    + aux_cache_gb
-                    + fitting.iter().map(|image| image.cache_gb).sum::<f64>(),
-                host_cache_holders: unit.cache_slots
-                    + aux_cache_holders
-                    + fitting.iter().map(|image| image.cache_slots).sum::<usize>(),
-                fanout: unit.fanout()
-                    * fitting.iter().map(|image| image.fanout()).product::<usize>(),
+                host_cache_gb: unit.cache_gb + aux_cache_gb + riding_cache_gb(riding),
+                host_cache_holders: unit.cache_slots + aux_cache_holders + riding_cache_slots(riding),
+                fanout: unit.fanout() * riding_fanout(riding),
             });
         }
     }
@@ -1327,16 +1490,6 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
         let with_aux = has_aux && baseline + unit.size + aux_cost <= ceiling;
         let reserved = if with_aux { aux_cost } else { 0.0 };
         let heavy_spent = if with_aux { aux_slots.plus(unit) } else { Slots::none().plus(unit) };
-        let fitting =
-            images_fitting(ceiling - baseline - unit.size - reserved, slot_cap.minus(heavy_spent));
-        let images_suffix = if fitting.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " & {}",
-                fitting.iter().map(|image| unit_reference(image)).collect::<Vec<_>>().join(" & ")
-            )
-        };
         let aux_suffix = if with_aux { " & +aux" } else { "" };
         // Only blame aux when aux actually exists but this heavy can't fit with it.
         if has_aux && !with_aux {
@@ -1345,27 +1498,39 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
                 unit.key
             ));
         }
-        let footprint =
-            baseline + unit.size + reserved + fitting.iter().map(|image| image.size).sum::<f64>();
         let aux_note = if has_aux && !with_aux { ", no aux" } else { "" };
-        sets.push(EmittedSet {
-            name: format!("heavy_{}", unit.key),
-            expr: format!("{}{}{}", unit.expr(), images_suffix, aux_suffix),
-            comment: format!("{:.1} GB + {} imgs{aux_note}", unit.size, fitting.len()),
-            footprint,
-            host_footprint: host_footprint(
-                unit.host_size.unwrap_or(0.0)
-                    + if with_aux { aux_host } else { 0.0 }
-                    + fitting.iter().map(|image| image.host_size.unwrap_or(0.0)).sum::<f64>(),
-            ),
-            host_cache_gb: unit.cache_gb
-                + if with_aux { aux_cache_gb } else { 0.0 }
-                + fitting.iter().map(|image| image.cache_gb).sum::<f64>(),
-            host_cache_holders: unit.cache_slots
-                + if with_aux { aux_cache_holders } else { 0 }
-                + fitting.iter().map(|image| image.cache_slots).sum::<usize>(),
-            fanout: unit.fanout() * fitting.iter().map(|image| image.fanout()).product::<usize>(),
-        });
+        let choices =
+            image_choices(ceiling - baseline - unit.size - reserved, slot_cap.minus(heavy_spent));
+        for (choice, riding) in choices.iter().enumerate() {
+            let base = format!("heavy_{}", unit.key);
+            heavy_of.insert(choice_name(&base, choice), base.clone());
+            sets.push(EmittedSet {
+                name: choice_name(&base, choice),
+                expr: format!("{}{}{}", unit.expr(), riding_suffix(riding), aux_suffix),
+                comment: format!("{:.1} GB + {} imgs{aux_note}", unit.size, riding.len()),
+                footprint: baseline + unit.size + reserved + riding_size(riding),
+                host_footprint: host_footprint(
+                    unit.host_size.unwrap_or(0.0)
+                        + if with_aux { aux_host } else { 0.0 }
+                        + riding_host(riding),
+                ),
+                host_cache_gb: unit.cache_gb
+                    + if with_aux { aux_cache_gb } else { 0.0 }
+                    + riding_cache_gb(riding),
+                host_cache_holders: unit.cache_slots
+                    + if with_aux { aux_cache_holders } else { 0 }
+                    + riding_cache_slots(riding),
+                fanout: unit.fanout() * riding_fanout(riding),
+            });
+        }
+    }
+
+    if image_choices_truncated.get() {
+        warnings.push(format!(
+            "an LLM set has room for more than {MAX_IMAGE_CHOICES} different choices of image \
+             models; the first {MAX_IMAGE_CHOICES} are declared (a safe under-declaration). \
+             Collapse image models into a `[groups]` entry to declare them all"
+        ));
     }
 
     // ---- evict_costs: which model the solver keeps when it has to choose ----
@@ -1684,8 +1849,11 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
         }
     }
 
-    let n_packs = sets.iter().filter(|set| set.name.starts_with("pack")).count();
-    let n_heavies = sets.iter().filter(|set| set.name.starts_with("heavy_")).count();
+    let distinct = |of: &std::collections::HashMap<String, String>| {
+        sets.iter().filter_map(|set| of.get(&set.name)).collect::<BTreeSet<_>>().len()
+    };
+    let n_packs = distinct(&pack_of);
+    let n_heavies = distinct(&heavy_of);
     Ok(MatrixPlan {
         vars: Vec::new(),
         evict_costs,

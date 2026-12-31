@@ -317,11 +317,22 @@ report an out-of-sync matrix that was in fact identical.
 
 A pack is maximal in **LLM units**, which does not mean the ceiling is full: two
 20 GB models on a 100 GB box leave room for an image server. The images that fit go
-into the pack's own expression, smallest first, because llama-swap treats any subset
-of a declared set as valid - `a & b & img` licenses `a & b` too, so this costs no
-extra set and no extra fan-out (an image is a single id, never an alternative group).
-They take the headroom the LLM knapsack left rather than competing for it, so this
-will not trade an LLM away to fit two images; that is the joint enumeration on the
+into the pack's own expression, because llama-swap treats any subset of a declared set
+as valid - `a & b & img` licenses `a & b` too, so it costs no extra fan-out.
+
+Which images fit is enumerated rather than filled. Each image unit can be resident
+whole, and a `[groups]` alternation can also be resident **narrowed** to its members up
+to some size, so one large member does not keep the rest of the group out of a set it
+does not fit in. Beside each pack, each light unit and each heavy, the builder declares
+every **maximal** choice of those options that fits in the GB and slot headroom left:
+no further image unit could be added and no narrowed alternation widened. A base with
+room for several choices gets one set per choice (`pack3`, `pack3_2`, ...), ordered by
+image count, then size, then membership, so the names are stable across a re-measure.
+Past 64 choices beside one base the rest are dropped with a warning, a safe
+under-declaration.
+
+The images take the headroom the LLM knapsack left rather than competing for it, so
+this will not trade an LLM away to fit two images; that is the joint enumeration on the
 roadmap.
 
 A set whose expression duplicates one already emitted is dropped, unless another set
@@ -354,9 +365,10 @@ The block is a set of named DSL expressions (see `SPEC.md` §3 for the grammar):
   (`|`), so the long OR-lists appear once and are referenced by `+g_<name>`. A
   single-variant model is referenced by its bare id (no helper).
 - `images` - the image pool (`&`, + `+aux`).
-- one `pack*` per maximal fitting combination of logical models (`&`, + `+aux`).
-- one `llmimg_*` per logical model with the largest image subset that still fits.
-- one `heavy_*` per heavy unit.
+- one `pack*` per maximal fitting combination of logical models (`&`, + `+aux`), and
+  one per maximal image choice beside it (§4.3).
+- one `llmimg_*` per logical model and maximal image choice that still fits.
+- one `heavy_*` per heavy unit and maximal image choice.
 - `evict_costs` (one per model, ranked by role, §4.7). No `vars:` are emitted: sets
   use full model ids (see `SPEC.md` §3).
 
