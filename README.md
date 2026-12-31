@@ -198,7 +198,7 @@ config is out of sync, for a health check to gate on.
 | command | what it does |
 |---|---|
 | `setup` | find your config + endpoint, detect the budget, write `llama-matrix.toml` |
-| `measure` | load each model alone and record its real footprint (GPU-touching, cached) |
+| `measure` | load each model alone and record its real footprint (GPU-touching, cached; `--box-only` re-reads the box totals and loads nothing) |
 | `build` | plan the routing; prints it, `--out FILE` writes it, `--apply` writes it into `config.yaml` |
 | `drift` | list, entry by entry, where the live config differs from a fresh build (read-only; `--check` exits 2 on drift) |
 | `validate` | load the tightest combination that fits and compare what it occupies with the prediction (GPU-touching) |

@@ -538,7 +538,8 @@ number:
 `aux_gpu` and `aux_host` are the summed `d_total` and host cost of the aux models.
 `spill` is what a full GPU pool takes from host RAM beyond dedicated VRAM,
 `max(0, ceiling − vram_total)`, on a device whose pool spans VRAM and GTT (`vram_total`
-in `_box.json`; 0 when the box records none). Every host reading is taken with one
+in `_box.json`, written by `measure` and by `measure --box-only`, which re-reads the
+box's totals and loads nothing; 0 when the box records none). Every host reading is taken with one
 model loaded, below the VRAM line, so none of them contains that overflow: a
 combination that fills the `gpu` pool would otherwise take host RAM nobody is charged
 for. The router header says how much `ram` holds back. A `ram` pool of zero or less is

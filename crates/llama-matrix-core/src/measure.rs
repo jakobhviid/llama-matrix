@@ -966,6 +966,22 @@ fn store_measurement(
     Ok(true)
 }
 
+/// Re-read the box's fixed facts (the GPU pool total, dedicated VRAM, host RAM total)
+/// from the sensors and update `_box.json`, keeping every measured figure. Loads and
+/// unloads nothing: these are totals, read from sysfs, `/proc` or the driver, not
+/// occupancy, so they need no quiet box.
+pub fn refresh_box(store: &Store) -> Result<BoxMeta> {
+    let gpu = platform::detect().context("reading the box needs a GPU sensor")?;
+    let mut meta = store.read_box()?;
+    meta.detected_total = Some(round2(gpu.total_gb()?));
+    meta.vram_total = gpu.dedicated_gb().map(round2);
+    if let Some(host) = platform::host_memory() {
+        meta.host_total = Some(round2(host.total_gb));
+    }
+    store.write_box(&meta)?;
+    Ok(meta)
+}
+
 /// Run the sweep. Detects the GPU (errors if none - measure needs a sensor).
 ///
 /// `progress` is called as each model starts and finishes; pass `&|_| {}` to ignore

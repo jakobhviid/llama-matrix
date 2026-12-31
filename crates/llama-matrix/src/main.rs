@@ -75,6 +75,10 @@ enum Cmd {
         /// Restrict to these model ids (comma-separated).
         #[arg(long)]
         only: Option<String>,
+        /// Only re-read the box's totals (GPU pool, dedicated VRAM, host RAM) into
+        /// the store. Loads and unloads nothing, so it is safe on a busy box.
+        #[arg(long, conflicts_with_all = ["force", "only"])]
+        box_only: bool,
     },
     /// Plan the routing from measured footprints (pure; safe anytime).
     ///
@@ -260,7 +264,14 @@ fn run(cli: Cli) -> Result<()> {
             endpoint,
             force,
             only,
-        }) => cmd_measure(config, endpoint, force, only, json)?,
+            box_only,
+        }) => {
+            if box_only {
+                cmd_measure_box(json)?
+            } else {
+                cmd_measure(config, endpoint, force, only, json)?
+            }
+        }
         Some(Cmd::Setup { config, endpoint }) => cmd_setup(config, endpoint, json)?,
         Some(Cmd::Drift { check }) => {
             if !cmd_drift(json)? && check {
@@ -689,6 +700,25 @@ fn cmd_setup(config: Option<String>, endpoint: Option<String>, json: bool) -> Re
 }
 
 /// `measure` - the GPU-touching solo-footprint sweep.
+/// `measure --box-only`: re-read the box's totals without loading anything.
+fn cmd_measure_box(json: bool) -> Result<()> {
+    let store = open_store(&std::env::current_dir()?, json)?;
+    let meta = llama_matrix_core::measure::refresh_box(&store)?;
+    if json {
+        println!("{}", serde_json::to_string(&meta)?);
+        return Ok(());
+    }
+    let gb = |value: Option<f64>| value.map_or("unreadable".to_string(), |v| format!("{v:.2} GB"));
+    ui::ok(&format!(
+        "box totals recorded in {}: GPU pool {}, dedicated VRAM {}, host RAM {}",
+        store.dir().join("_box.json").display(),
+        gb(meta.detected_total),
+        meta.vram_total.map_or("no VRAM/GTT split".to_string(), |v| format!("{v:.2} GB")),
+        gb(meta.host_total)
+    ));
+    Ok(())
+}
+
 fn cmd_measure(
     config: Option<String>,
     endpoint: Option<String>,
@@ -1145,8 +1175,9 @@ fn print_build_notes(planned: &Planned) {
     let hand_set = planned.hand_set();
     if !hand_set.is_empty() {
         ui::info(&format!(
-            "{} hand-set footprint(s), not measured: {}. A fronted service with a placeholder \
-             `cmd` never loads, so its number is the operator's declaration",
+            "{} hand-set footprint(s), not measured: {}. Each number is the operator's \
+             declaration: right for a fronted service whose placeholder `cmd` never loads; a \
+             model that runs a real server can be measured instead",
             hand_set.len(),
             hand_set.join(", ")
         ));

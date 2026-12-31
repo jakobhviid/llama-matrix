@@ -417,6 +417,14 @@ neither).
 A store measured without `d_host` gets no host check, and `build` says so; re-measure
 to enable it.
 
+**A GPU pool that spans VRAM and GTT** (an AMD APU, or a card whose driver maps host
+RAM as GTT) serves whatever does not fit dedicated VRAM from host RAM, and no model's
+solo host reading contains that. With `vram_total` in the store, the `ram` pool holds
+back `max(0, ceiling - vram_total)` and the router header says how much (`# ram holds
+back 11.5 GB: ...`). `measure` records `vram_total`; on a store measured before it
+existed, `llama-matrix measure --box-only` records it (with the GPU pool and host RAM
+totals) and loads nothing, so it needs no quiet box.
+
 When the host side is tight, work it in this order:
 
 1. **Read what dominates.** Under capacity, each model's `ram` usage in the preview is
