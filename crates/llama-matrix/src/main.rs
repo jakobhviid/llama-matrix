@@ -1163,6 +1163,7 @@ mod doc_tests {
         let populated = llama_matrix_core::cache::Measurement {
             status: "ok".into(),
             d_total: 49.05,
+            load_total: Some(30.05),
             d_vram: Some(48.77),
             d_gtt: Some(0.27),
             abs_total: 49.21,

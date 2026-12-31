@@ -98,6 +98,11 @@ pub const TTS_PROXY_EVICT_COST: u32 = 1;
 pub const STT_EVICT_COST: u32 = 2;
 pub const EMBED_EVICT_COST: u32 = 3;
 pub const RERANK_EVICT_COST: u32 = 4;
+/// A TTS server reloads about as fast as whisper.
+pub const TTS_EVICT_COST: u32 = 2;
+/// A decision server is a small LLM serving one fixed task, with a reload of a few
+/// seconds: priced with the slowest service tier, below the conversational models.
+pub const DECISION_EVICT_COST: u32 = 4;
 
 /// Floor for the derived `llm` tier. Above every service tier, round, and stable for
 /// small rosters, leaving numeric room to hand-tune a single model between tiers.
@@ -130,10 +135,12 @@ pub struct EvictCosts {
     pub embed: Option<u32>,
     pub rerank: Option<u32>,
     pub stt: Option<u32>,
+    pub tts: Option<u32>,
+    pub decision: Option<u32>,
     #[serde(rename = "tts-proxy", alias = "tts_proxy")]
     pub tts_proxy: Option<u32>,
-    /// Shorthand for all four service tiers at once (`embed`, `rerank`, `stt`,
-    /// `tts-proxy`). A tier set individually wins over it.
+    /// Shorthand for the five service tiers at once (`embed`, `rerank`, `stt`,
+    /// `tts`, `tts-proxy`). A tier set individually wins over it.
     ///
     /// Kept because it is the key existing configs already use, and because "price
     /// the small services together" is a thing people reasonably want to say in one
@@ -172,6 +179,8 @@ impl EvictCosts {
             Embed => self.embed.or(self.aux).unwrap_or(EMBED_EVICT_COST),
             Rerank => self.rerank.or(self.aux).unwrap_or(RERANK_EVICT_COST),
             Stt => self.stt.or(self.aux).unwrap_or(STT_EVICT_COST),
+            Tts => self.tts.or(self.aux).unwrap_or(TTS_EVICT_COST),
+            Decision => self.decision.unwrap_or(DECISION_EVICT_COST),
             TtsProxy => self.tts_proxy.or(self.aux).unwrap_or(TTS_PROXY_EVICT_COST),
         }
     }
@@ -186,6 +195,8 @@ impl EvictCosts {
             ("embed", self.embed),
             ("rerank", self.rerank),
             ("stt", self.stt),
+            ("tts", self.tts),
+            ("decision", self.decision),
             ("tts-proxy", self.tts_proxy),
             ("aux", self.aux),
         ];

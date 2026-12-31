@@ -50,7 +50,7 @@ images = ["image-a", "image-b"]
 # Type is derived from the launch command and decides the LOAD TRIGGER, so a backend
 # the derivation does not recognise falls back to `llm`, gets sent a chat completion,
 # and fails to load. Name it here instead. One of: llm, embed, rerank, stt, image,
-# tts-proxy. An unrecognised value is an error, not a no-op.
+# tts, decision, tts-proxy. An unrecognised value is an error, not a no-op.
 "my-sd-fork" = "image"
 
 [groups]                   # DISTINCT model ids collapsed into one mutually exclusive unit.
@@ -68,8 +68,10 @@ image  = 5
 rerank = 4
 embed  = 3
 stt    = 2
+tts    = 2
+decision = 4
 "tts-proxy" = 1
-aux    = 3                 # shorthand: sets embed/rerank/stt/tts-proxy at once
+aux    = 3                 # shorthand: sets embed/rerank/stt/tts/tts-proxy at once
 
 [evict_costs.models]       # per-model-id overrides, which win over the role tier.
 "qwen3-coder-30b" = 40
@@ -121,15 +123,18 @@ Every model in the matrix is emitted with a cost, resolved in this order:
 
 1. a `[evict_costs.models]` entry for that exact model id;
 2. the tier for its **model type** (§6);
-3. the `aux` shorthand, which sets all four service tiers at once;
+3. the `aux` shorthand, which sets the five service tiers at once (`embed`, `rerank`,
+   `stt`, `tts`, `tts-proxy`);
 4. the built-in for that type.
 
 | type | built-in | reload on the reference box |
 |---|---|---|
 | `tts-proxy` | `1` | instant: it fronts a service that is already running |
 | `stt` | `2` | ~2 s |
+| `tts` | `2` | a few seconds |
 | `embed` | `3` | ~2 s |
 | `rerank` | `4` | ~8 s |
+| `decision` | `4` | ~5 s; a small LLM serving one fixed task |
 | `image` | `5` | reads as ~2 s to `ready`, but see below |
 | `llm` | `max(20, Σ image costs + 1)` | 10 s to 100 s |
 
@@ -281,12 +286,13 @@ one entry per distinct footprint it has been measured at:
 
 ```json
 {
-  "type": "llm",              // llm | embed | rerank | stt | image | tts-proxy
+  "type": "llm",              // llm | embed | rerank | stt | image | tts | decision | tts-proxy
   "file": "/models/Coder-70B/Coder-70B-Q4_K_M.gguf",  // in-container path
   "measurements": {
     "b7e718dc3aac": {         // param-hash of the footprint-affecting flags
       "status": "ok",         // ok | FAILED
       "d_total": 49.05,       // GB delta over baseline - the primary number
+      "load_total": 30.05,    // optional; GB held at load, where d_total is a ceiling above it
       "d_vram": 48.77, "d_gtt": 0.27,           // optional; omitted, never 0, when unknown
       "abs_total": 49.21, "abs_vram": 48.92, "abs_gtt": 0.29,
       "load_s": 42.0,         // seconds to ready → feeds evict_costs
@@ -346,6 +352,18 @@ what makes a disagreement between them visible). Only a confirmed entry is adopt
 > with `probe_image_size`, as the footprint does. A llama.cpp model's peak equals its
 > resident footprint. `weights_gb` totals the weights the command loads (§7.2), and is
 > absent rather than partial when any of them could not be accounted for.
+
+> **`load_total` is set where the load is not the ceiling.** A Gufo LLM (`gufo serve
+> llm`) reserves a session-state pool when it loads and maps it only as sessions fill,
+> so the occupancy read at load is short of what the model comes to hold with its
+> sessions deep. For such a model `measure` reads the reserved pool once the model is
+> `ready`, from the `gufo_shared_state_bytes` gauge in `/upstream/<id>/metrics`, else
+> from `state_reserved_mib` in the last `event=load_completed` line llama-swap's
+> `/logs/stream/upstream` buffer holds for the model's first `--served-model-name`. It
+> records `d_total = load + pool` and keeps the load figure in `load_total`, so `build`
+> plans against the ceiling and a re-measure records the ceiling again. Where neither
+> source answers, `d_total` is the load figure and the entry is recorded unconfirmed
+> (§7.2), with the reason, so `on_unconfirmed` decides rather than an optimistic number.
 
 **Consumer rule (build):** for each model, compute its param-hash from the *current*
 config, read `measurements/<id>.json`, and select `measurements[hash]`.
@@ -529,6 +547,7 @@ llama-matrix reads a standard llama-swap `config.yaml`:
 
 | detected in `cmd` | type |
 |---|---|
+| `gufo serve <task>`: `asr` / `embedding` / `rerank` / `tts` / `decision`, and `llm` or no task | `stt` / `embed` / `rerank` / `tts` / `decision`, and `llm` |
 | an image/diffusion server binary (e.g. `sd-server`) | `image` |
 | a whisper server binary (e.g. `whisper-server`) | `stt` |
 | `--reranking` | `rerank` |
@@ -539,8 +558,13 @@ Hand-set proxy entries (e.g. a fronted TTS service with a placeholder `cmd`) are
 typed `tts-proxy` and excluded from the measure worklist; their footprint is set in
 their `measurements/<id>.json` by hand (often ~0 GPU).
 
+Gufo serves every task from one binary, so its commands are typed by the word after
+`serve`, ahead of every other rule. The binary has to be the command's first word, by
+name or by path. A Gufo command is never a proxy entry, though a Gufo LLM may name no
+weight file (it can resolve pinned weights).
+
 **`[types]` overrides the derivation, per id** (§1). The derivation reads the binary
-and flags, which covers llama.cpp, stable-diffusion.cpp and whisper.cpp and falls back
+and flags, which covers llama.cpp, stable-diffusion.cpp, whisper.cpp and Gufo and falls back
 to `llm` for anything else. That fallback is not harmless: type picks the **load
 trigger** (§7), so an unrecognised image backend is sent a chat completion, fails to
 load, and is excluded from the matrix with a reason that points at the wrong thing.
@@ -561,6 +585,13 @@ why awaiting it is load-bearing rather than tidy.
 | rerank | `POST /v1/rerank` | `{"model":M,"query":"x","documents":["a","b"]}` |
 | stt | `POST /v1/audio/transcriptions` (multipart) | `model=M`, `file=@<tiny.wav>` |
 | image | `POST /v1/images/generations` | `{"model":M,"prompt":"a cube","size":<probe_image_size>}` |
+| tts | `POST /v1/audio/speech` | `{"model":M,"input":"hello","voice":V}` |
+| decision | `POST /upstream/M/v1/systemone` | `{"model":M,"state":{"x":"y"},"questions":{"q":{"type":"noul","instructions":"Is x equal to y?"}}}` |
+
+`V` is the first id `GET /upstream/M/v1/audio/voices` lists: a fixed-speaker model
+refuses a request without one. A server with no such route gets no `voice` and takes
+its default. llama-swap has no top-level route for a decision server, hence
+`/upstream/`.
 
 The image body's `size` comes from `probe_image_size` (§1.1, default `1024x1024`), not
 a fixed token resolution: what a diffusion backend allocates scales with the
@@ -640,7 +671,10 @@ is the allocation**:
    ready rather than from a second request that could catch it being evicted.
 2. **Await the trigger.** A 2xx means the work that allocates has finished. A non-2xx or
    a transport failure means the model may be half-loaded or already tearing down, so
-   nothing is recorded beyond a `FAILED` entry naming the status. Overrunning the wait
+   nothing is recorded beyond a `FAILED` entry naming the status. A Gufo server is the
+   exception to the status half: it allocates when it loads, not during the request,
+   so once llama-swap reports it `ready` any HTTP answer confirms the load, and only a
+   request that got no answer is a failure. Overrunning the wait
    budget (900 s, measured from when the trigger was **fired**, so it never stacks on
    top of the 300 s ready timeout) records the reading with
    `allocation_confirmed: false`.
@@ -801,7 +835,7 @@ and is why `-cram` is on the param-hash strip list (§4) despite affecting memor
 affects an axis the measurement does not carry.
 
 So, per model: `host_gb = d_host + (declared -cram, else host_cache_gb)`, and
-`host_cache_gb` is `0` for a backend that is not llama.cpp, and `0` for a hand-set
+`host_cache_gb` is `0` for a backend that holds no such cache, and `0` for a hand-set
 proxy entry (a fronted service llama-swap does not start holds no host RAM of
 llama-swap's; whatever it uses is already inside `host_baseline`).
 
@@ -812,6 +846,15 @@ distinct inputs, with the weights on the GPU throughout. An embed or rerank serv
 a llama-server and fills the same cache, which is why `host_cache_gb` applies to
 `llm`, `embed` and `rerank` alike. It also shows why `d_host` alone cannot be the
 answer: the load-trigger's one tiny prompt leaves it at the 1.64 GB end.
+
+**Gufo states its cache under its own flag.** A Gufo LLM (`gufo serve llm`) holds a
+host prompt cache sized by `--cache-ram-bytes <bytes>`: `off` declares zero, and `0` is
+Gufo's automatic size (half of free host RAM, at most 32 GiB), assumed at its 32 GiB
+cap. Unstated, `host_cache_gb` applies as for llama.cpp. Gufo's task servers (`asr`,
+`embedding`, `rerank`, `tts`, `decision`) hold none, whatever their type, and a host
+suggestion that names `-cram` also gives the `--cache-ram-bytes` value where a Gufo LLM
+holds a cache. Unlike `-cram`, `--cache-ram-bytes` stays in the param-hash: Gufo's
+cache is not known to sit on the host alone, and an uncertain flag stays in the hash.
 
 **The check.** Each emitted set is totalled as `host_baseline + Σ members` and
 compared against `host_ceiling = host_budget - host_margin`, exactly mirroring the

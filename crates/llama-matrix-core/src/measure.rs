@@ -608,13 +608,25 @@ struct Trigger {
     /// when the sweep starts waiting, so a model's total cost is bounded by the
     /// trigger timeout instead of stacking it on top of the ready timeout.
     fired_at: Instant,
+    /// Does any HTTP answer prove the load, whatever its status? True for a backend
+    /// that allocates when it loads rather than during the request (Gufo): the
+    /// footprint is what is being measured, and a 4xx from a process llama-swap
+    /// reports `ready` says nothing about memory. False for llama.cpp and
+    /// sd-server, where the request is the allocation and a refusal means the
+    /// reading may be incomplete.
+    any_answer_loads: bool,
 }
 
 /// Fire the model's load-trigger on its own thread and hand back a [`Trigger`].
 ///
 /// The request's own timeout matches the wait budget, so when the sweep stops waiting
 /// the thread is already unwinding rather than allocating behind its back.
-fn trigger(model: &str, model_type: ModelType, options: &MeasureOptions) -> Trigger {
+fn trigger(
+    model: &str,
+    model_type: ModelType,
+    any_answer_loads: bool,
+    options: &MeasureOptions,
+) -> Trigger {
     let model = model.to_string();
     let endpoint = options.endpoint.clone();
     let image_size = options.probe_image_size.clone();
@@ -640,6 +652,32 @@ fn trigger(model: &str, model_type: ModelType, options: &MeasureOptions) -> Trig
                     .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
                     .send_bytes(&body)
             }
+            ModelType::Tts => {
+                // A fixed-speaker model refuses a request without a voice, so take
+                // the first one it lists. A server with no voices route (a proxied
+                // Kokoro, say) takes its default when none is sent.
+                let voice = agent
+                    .get(&format!("{endpoint}/upstream/{model}/v1/audio/voices"))
+                    .call()
+                    .ok()
+                    .and_then(|response| response.into_json::<serde_json::Value>().ok())
+                    .and_then(|voices| first_voice(&voices));
+                let mut body = serde_json::json!({"model": model, "input": "hello"});
+                if let Some(voice) = voice {
+                    body["voice"] = serde_json::Value::String(voice);
+                }
+                agent.post(&format!("{endpoint}/v1/audio/speech")).send_json(body)
+            }
+            // llama-swap has no top-level route for a decision server, hence
+            // `/upstream/`. The question carries instructions, which costs nothing
+            // and is the shape known to be answered.
+            ModelType::Decision => agent
+                .post(&format!("{endpoint}/upstream/{model}/v1/systemone"))
+                .send_json(serde_json::json!({
+                    "model": model,
+                    "state": {"x": "y"},
+                    "questions": {"q": {"type": "noul", "instructions": "Is x equal to y?"}}
+                })),
             ModelType::Llm | ModelType::TtsProxy => agent
                 .post(&format!("{endpoint}/v1/chat/completions"))
                 .send_json(serde_json::json!({
@@ -658,7 +696,19 @@ fn trigger(model: &str, model_type: ModelType, options: &MeasureOptions) -> Trig
         };
         let _ = sender.send(outcome);
     });
-    Trigger { outcome, fired_at: Instant::now() }
+    Trigger { outcome, fired_at: Instant::now(), any_answer_loads }
+}
+
+/// The first voice id in an OpenAI-style `/v1/audio/voices` list (`data[].id`), or
+/// in a bare list of ids or of objects with one.
+fn first_voice(voices: &serde_json::Value) -> Option<String> {
+    let list = voices.get("data").or(voices.get("voices")).unwrap_or(voices).as_array()?;
+    let first = list.first()?;
+    first
+        .as_str()
+        .or_else(|| first.get("id").and_then(serde_json::Value::as_str))
+        .or_else(|| first.get("name").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
 }
 
 /// Whether a model's allocation is known to have finished, and the highest occupancy
@@ -689,7 +739,9 @@ fn await_allocation(trigger: &Trigger, gpu: &dyn GpuMemory, budget: Duration) ->
     loop {
         peak = peak.max(gpu.used_gb().unwrap_or(0.0));
         match trigger.outcome.recv_timeout(TRIGGER_SAMPLE_INTERVAL) {
-            Ok(TriggerOutcome::Answered(status)) if (200..300).contains(&status) => {
+            Ok(TriggerOutcome::Answered(status))
+                if (200..300).contains(&status) || trigger.any_answer_loads =>
+            {
                 return Allocation::Confirmed { peak };
             }
             Ok(TriggerOutcome::Answered(status)) => {
@@ -1069,7 +1121,8 @@ pub fn sweep(
             ));
         }
 
-        let fired = trigger(&record.id, record.model_type, options);
+        let gufo = crate::model::gufo_task(&record.cmd).is_some();
+        let fired = trigger(&record.id, record.model_type, gufo, options);
         let ready = wait_ready(&agent, &options.endpoint, &record.id, options.load_timeout);
 
         // Every path below yields at most one measurement and then falls through to a
@@ -1180,11 +1233,22 @@ pub fn sweep(
                             // occupancy then stopped moving. Either one missing means
                             // the number may be incomplete, which is recorded rather
                             // than assumed away.
-                            let confirmed = trigger_note.is_none() && settled.settled;
+                            // A Gufo LLM's ceiling is its load plus the session
+                            // state it reserved and maps lazily. Not knowing the
+                            // second half leaves the footprint short, so it is
+                            // recorded as unconfirmed rather than trusted.
+                            let reserved = (crate::model::gufo_task(&record.cmd) == Some("llm"))
+                                .then(|| {
+                                    gufo_reserved_state(&options.endpoint, &record.id, &record.cmd)
+                                });
+                            let reserve_note = reserved.as_ref().and_then(|read| read.clone().err());
+                            let confirmed = trigger_note.is_none()
+                                && settled.settled
+                                && reserve_note.is_none();
                             if !confirmed {
                                 summary.unconfirmed_allocation.push(Failure {
                                     id: record.id.clone(),
-                                    reason: trigger_note.unwrap_or_else(|| {
+                                    reason: trigger_note.or(reserve_note).unwrap_or_else(|| {
                                         format!(
                                             "occupancy was still changing after {}s of sampling, \
                                              so the footprint may be incomplete",
@@ -1278,11 +1342,16 @@ pub fn sweep(
                                 }
                                 _ => None,
                             };
-                            let d_total = round2(used - model_baseline);
+                            let load_total = round2(used - model_baseline);
+                            let (d_total, load_total) = match reserved {
+                                Some(Ok(pool)) => (round2(load_total + pool), Some(load_total)),
+                                _ => (load_total, None),
+                            };
                             let peak = trigger_peak.max(settled.peak) - model_baseline;
                             let measurement = Measurement {
                                 status: "ok".to_string(),
                                 d_total,
+                                load_total,
                                 abs_total: round2(used),
                                 d_vram,
                                 d_gtt,
@@ -1536,8 +1605,9 @@ pub fn validate(
     let mut fired = Vec::new();
     for (position, id) in combo.iter().enumerate() {
         progress(Progress::Loading { index: position + 1, total, id });
-        let model_type = by_id[id.as_str()].model_type;
-        let trigger = trigger(id, model_type, options);
+        let record = by_id[id.as_str()];
+        let gufo = crate::model::gufo_task(&record.cmd).is_some();
+        let trigger = trigger(id, record.model_type, gufo, options);
         wait_ready(&agent, &options.endpoint, id, options.load_timeout);
         fired.push(trigger);
     }
@@ -1618,6 +1688,77 @@ pub fn validate(
         store.write_box(&meta)?;
     }
     Ok(Some(validation))
+}
+
+/// The `gufo_shared_state_bytes` gauge from a Gufo `/metrics` body, in bytes: the
+/// whole session-state pool the server reserved at load. Unlabelled, and possibly
+/// float-formatted.
+fn parse_state_gauge(metrics: &str) -> Option<f64> {
+    metrics.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == "gufo_shared_state_bytes").then(|| fields.next()?.parse().ok())?
+    })
+}
+
+/// `state_reserved_mib` from the last `event=load_completed` line Gufo logged for
+/// `served_name`, in MiB. Gufo logs a model under its first `--served-model-name`.
+fn parse_load_line(log: &str, served_name: &str) -> Option<f64> {
+    let model = format!("model={served_name}");
+    log.lines()
+        .filter(|line| line.contains("event=load_completed"))
+        .filter(|line| line.split_whitespace().any(|field| field == model))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("state_reserved_mib="))
+                .and_then(|mib| mib.parse().ok())
+        })
+        .next_back()
+}
+
+/// The name Gufo logs a model under: its first `--served-model-name`, else the id.
+fn gufo_served_name<'a>(cmd: &'a str, id: &'a str) -> &'a str {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    tokens
+        .iter()
+        .position(|token| *token == "--served-model-name")
+        .and_then(|index| tokens.get(index + 1).copied())
+        .unwrap_or(id)
+}
+
+/// GB a loaded Gufo LLM has reserved for session state, which it maps only as
+/// sessions fill, so the load reading does not hold it.
+///
+/// Read from the server's `/metrics` gauge, else from the `load_completed` line in
+/// llama-swap's upstream log buffer, for models that publish no gauge. `Err` names
+/// what was tried when neither answered.
+fn gufo_reserved_state(endpoint: &str, id: &str, cmd: &str) -> Result<f64, String> {
+    let agent = ureq::builder().timeout(Duration::from_secs(5)).build();
+    let gauge = agent
+        .get(&format!("{endpoint}/upstream/{id}/metrics"))
+        .call()
+        .ok()
+        .and_then(|response| response.into_string().ok())
+        .and_then(|body| parse_state_gauge(&body));
+    if let Some(bytes) = gauge {
+        return Ok(bytes / platform::BYTES_PER_GIB);
+    }
+    // The stream stays open, so read what the buffer holds and stop at the timeout.
+    let stream = ureq::builder().timeout_read(Duration::from_secs(3)).build();
+    let mut log = Vec::new();
+    if let Ok(response) = stream.get(&format!("{endpoint}/logs/stream/upstream")).call() {
+        let _ = std::io::Read::read_to_end(&mut response.into_reader(), &mut log);
+    }
+    let served_name = gufo_served_name(cmd, id);
+    parse_load_line(&String::from_utf8_lossy(&log), served_name)
+        .map(|mib| mib / 1024.0)
+        .ok_or_else(|| {
+            format!(
+                "Gufo reserves session state at load and maps it only as sessions fill, and \
+                 its size could not be read: no gufo_shared_state_bytes in \
+                 /upstream/{id}/metrics, and no load_completed line for model={served_name} in \
+                 /logs/stream/upstream. The footprint is the load figure, short of the ceiling"
+            )
+        })
 }
 
 fn round2(value: f64) -> f64 {
@@ -1721,7 +1862,35 @@ mod tests {
         }
         // The sender is handed back so the caller can keep the channel open: dropping
         // it would look like a finished trigger rather than a stalled one.
-        (sender, Trigger { outcome: receiver, fired_at: Instant::now() })
+        (sender, Trigger { outcome: receiver, fired_at: Instant::now(), any_answer_loads: false })
+    }
+
+    /// A Gufo server answered the load-trigger with a 404 after llama-swap reported
+    /// it `ready`, and no footprint was recorded, although Gufo allocates when it
+    /// loads. Issue #2.
+    #[test]
+    fn any_answer_confirms_a_backend_that_allocates_at_load() {
+        let gpu = ScriptedGpu::new(&[2.0]);
+        let (_sender, mut trigger) = trigger_holding(Some(TriggerOutcome::Answered(404)));
+        trigger.any_answer_loads = true;
+        assert!(matches!(
+            await_allocation(&trigger, &gpu, Duration::from_secs(5)),
+            Allocation::Confirmed { .. }
+        ));
+        // Not an unanswered request, though: that proves nothing about the load.
+        let (_sender, mut trigger) =
+            trigger_holding(Some(TriggerOutcome::Failed("connection refused".into())));
+        trigger.any_answer_loads = true;
+        assert!(matches!(
+            await_allocation(&trigger, &gpu, Duration::from_secs(5)),
+            Allocation::Rejected { .. }
+        ));
+        // And llama.cpp keeps the strict reading.
+        let (_sender, trigger) = trigger_holding(Some(TriggerOutcome::Answered(404)));
+        assert!(matches!(
+            await_allocation(&trigger, &gpu, Duration::from_secs(5)),
+            Allocation::Rejected { .. }
+        ));
     }
 
     /// The report's core failure: a reading taken while the model is still loading.
@@ -2088,5 +2257,52 @@ mod tests {
         assert!(text.contains("whisper-1"));
         assert!(text.contains("filename=\"a.wav\""));
         assert!(text.trim_end().ends_with("--B--"));
+    }
+
+    /// The gauge as Gufo publishes it: unlabelled, in bytes, beside counters whose
+    /// names share its words.
+    #[test]
+    fn the_state_gauge_is_read_in_bytes_and_only_by_its_exact_name() {
+        let body = "# HELP gufo_request_preemptions_total Requests stopped to free shared session state\n\
+                    gufo_request_preemptions_total 0\n\
+                    gufo_shared_state_bytes 4.0404287488e+10\n";
+        assert_eq!(parse_state_gauge(body), Some(40_404_287_488.0));
+        assert_eq!(parse_state_gauge("gufo_request_preemptions_total 3\n"), None);
+    }
+
+    /// A load line as llama-swap's upstream buffer carries it (2026-12-31), keyed by
+    /// the first served name, and the last one for that model winning.
+    #[test]
+    fn the_reserved_state_is_read_from_the_models_last_load_line() {
+        let line = |model: &str, mib: u32| {
+            format!(
+                "2026-12-31 16:19:26 [INFO] [loader] event=load_completed kind=text \
+                 elapsed_ms=17803 model={model} sessions=3 context_tokens=524288 \
+                 served_names={model},mistral-5-nano rss_mib=335 state_reserved_mib={mib} \
+                 state_mapped_mib=0 state_pooled_mib=4266"
+            )
+        };
+        let log = [
+            line("mistral-5-95b-a7b-nano-q4kxl", 9000),
+            "unrelated output".to_string(),
+            line("mistral-5-95b-a7b-nano-q4kxl-other", 1),
+            line("mistral-5-95b-a7b-nano-q4kxl", 17280),
+        ]
+        .join("\n");
+        assert_eq!(parse_load_line(&log, "mistral-5-95b-a7b-nano-q4kxl"), Some(17280.0));
+        assert_eq!(parse_load_line(&log, "qwen4"), None);
+
+        let cmd = "gufo serve llm -m /m.gguf --served-model-name mistral-5-95b-a7b-nano-q4kxl \
+                   --served-model-name mistral-5-nano";
+        assert_eq!(gufo_served_name(cmd, "id"), "mistral-5-95b-a7b-nano-q4kxl");
+        assert_eq!(gufo_served_name("gufo serve llm -m /m.gguf", "id"), "id");
+    }
+
+    #[test]
+    fn the_first_voice_is_taken_from_an_openai_style_list() {
+        let voices = serde_json::json!({"object": "list", "data": [{"id": "vivian"}, {"id": "ryan"}]});
+        assert_eq!(first_voice(&voices).as_deref(), Some("vivian"));
+        assert_eq!(first_voice(&serde_json::json!(["a", "b"])).as_deref(), Some("a"));
+        assert_eq!(first_voice(&serde_json::json!({"data": []})), None);
     }
 }

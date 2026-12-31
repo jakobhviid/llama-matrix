@@ -296,3 +296,68 @@ fn a_group_too_large_beside_an_llm_narrows_to_the_members_that_fit() {
     // Still one image at a time: no set holds two members of the group.
     assert!(!declares_together(&sets, "img853", "img877"), "{}", sets.join("\n"));
 }
+
+/// The host-RAM check assumed `host_cache_gb` (8 GB) of prompt cache for every server
+/// whose command stated no `-cram`. A Gufo LLM states its cache as
+/// `--cache-ram-bytes` (here 2.5 GiB), and Gufo's embedding and rerank servers hold
+/// none, so the set of all three was costed at 26.5 GB of cache instead of 2.5, and
+/// `on_host_overflow = "exclude"` dropped it. The warning blamed the two task
+/// servers and suggested a `-cram` they do not accept.
+///
+/// Observed on a live roster, reported as issue #3.
+#[test]
+fn a_gufo_prompt_cache_is_costed_from_its_own_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm_cmd = "gufo serve llm -i 127.0.0.1 -p 9029 -m /models/chat.gguf -c 65536 --cache-ram-bytes 2684354560 --served-model-name chat";
+    let embed_cmd = "gufo serve embedding -i 127.0.0.1 -p 9032 -m /models/emb";
+    let rerank_cmd = "gufo serve rerank -i 127.0.0.1 -p 9033 -m /models/rr";
+    fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            "models:\n  \"chat\":\n    cmd: >\n      {llm_cmd}\n    # a comment inside the stanza\n  \"emb\":\n    cmd: \"{embed_cmd}\"\n  \"rr\":\n    cmd: \"{rerank_cmd}\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("llama-matrix.toml"),
+        "budget = 100.0\nmargin = 4.0\non_host_overflow = \"exclude\"\n",
+    )
+    .unwrap();
+    let measurements = dir.path().join("measurements");
+    fs::create_dir_all(&measurements).unwrap();
+    // Host: 64 GB less a 4 GB margin, 4 GB held with nothing loaded.
+    fs::write(
+        measurements.join("_box.json"),
+        r#"{"baseline":0.0,"detected_total":100.0,"host_total":64.0,"host_baseline":4.0}"#,
+    )
+    .unwrap();
+    for (id, kind, cmd, gb, host) in [
+        ("chat", "llm", llm_cmd, 40.0, 40.0),
+        ("emb", "embed", embed_cmd, 1.0, 1.0),
+        ("rr", "rerank", rerank_cmd, 1.0, 1.0),
+    ] {
+        fs::write(
+            measurements.join(format!("{id}.json")),
+            format!(
+                r#"{{"type":"{kind}","file":null,"measurements":{{"{}":{{"status":"ok","d_total":{gb},"d_host":{host},"allocation_confirmed":true}}}}}}"#,
+                param_hash(cmd)
+            ),
+        )
+        .unwrap();
+    }
+
+    let output = Command::cargo_bin("llama-matrix")
+        .unwrap()
+        .current_dir(dir.path())
+        .arg("build")
+        .assert()
+        .success();
+    let block = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+    assert!(!block.contains("HOST RAM"), "{block}");
+    let sets = built_sets(dir.path());
+    assert!(
+        sets.iter().any(|line| line.contains("chat") && line.contains("+aux")),
+        "chat with the two task servers fits the host: {}",
+        sets.join("\n")
+    );
+}

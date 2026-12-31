@@ -246,10 +246,11 @@ bitten by once.
 
 ### 4.2 Roles
 
-- **aux** - small, always-useful service models (embeddings, rerank, STT, TTS
-  proxy). They **ride along** with everything: their cost is reserved in every
+- **aux** - small, always-useful service models (embeddings, rerank, STT, TTS, and a
+  TTS proxy). They **ride along** with everything: their cost is reserved in every
   combination so a request for one never evicts an LLM. Type-derived by default,
-  overridable in `[roles]`.
+  overridable in `[roles]`. A `decision` server is not aux by type: it is an LLM in
+  size, so it competes for room as one.
 
   **A non-empty `[roles]` list replaces the derivation rather than adding to it**, and
   that is the point of the table. Riding along is not free: aux is reserved in *every*
@@ -428,7 +429,7 @@ thrashes on every alternating request, paying a full reload each time, while an 
 pool nothing has touched for hours stays resident.
 
 So the costs are **tiered by model type**, ordered by what it costs to get each one
-serving again: `tts-proxy` < `stt` < `embed` < `rerank` < `image` < `llm`, with the
+serving again: `tts-proxy` < `stt`, `tts` < `embed` < `rerank`, `decision` < `image` < `llm`, with the
 `llm` tier derived as `Σ image costs + 1` (floored at 20). Three properties are
 deliberate:
 

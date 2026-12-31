@@ -221,14 +221,16 @@ All of the above are compiled into `llama-matrix --llm`.
   to build). An unconfirmed footprint is re-measured on the next sweep rather than
   reused, so a store that holds none sweeps in full.
 - The **host-RAM** check needs one assumed number: how much prompt cache a
-  llama-server holds when its command does not state `-cram`. It defaults to 8 GB,
+  llama-server holds when its command does not state `-cram` (or a Gufo LLM,
+  `--cache-ram-bytes`). It defaults to 8 GB,
   llama.cpp's own per-process default, and sets that exceed the host ceiling are named
   rather than dropped (`configure set on_host_overflow exclude` to drop them). Set
   `-cram <MiB>` per entry and nothing is assumed; set `host_cache_gb 0` if your
   llama.cpp has no such cache. A store measured before host RAM was recorded gets no
   host check, and `build` says so.
 - Model **type** is inferred from the launch command (`sd-server` → image,
-  `whisper-server` → stt, `--embedding`/`--reranking` → embed/rerank, else llm). An
+  `whisper-server` → stt, `--embedding`/`--reranking` → embed/rerank,
+  `gufo serve <task>` → that task's type, else llm). An
   unusual backend binary falls back to `llm`; if its load-trigger then doesn't fit
   it's recorded `FAILED` and excluded, never mis-measured. Name it in `[types]`
   (`"my-sd-fork" = "image"`) and it is measured correctly.

@@ -316,7 +316,7 @@ rerank      = 4
 embed       = 3
 stt         = 2
 "tts-proxy" = 1    # a placeholder fronting a service that is already running
-aux         = 3    # shorthand: sets embed/rerank/stt/tts-proxy at once
+aux         = 3    # shorthand: sets embed/rerank/stt/tts/tts-proxy at once
 
 [evict_costs.models]
 "qwen3-coder-30b" = 40       # this one outranks even the other chat models

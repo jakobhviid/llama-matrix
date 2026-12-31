@@ -59,6 +59,9 @@ pub struct ModelFootprint {
     /// or not its size is declared? This is what `max_cache_holders_per_set` counts,
     /// because it is what spends the host budget.
     pub holds_cache: bool,
+    /// The flag that sizes that cache on this backend: `-cram` for llama.cpp,
+    /// `--cache-ram-bytes` for Gufo. Named by a host-RAM suggestion.
+    pub cache_flag: &'static str,
     /// Does this model occupy a residency slot? A proxy entry fronts a service
     /// llama-swap does not allocate for, so it is reserved overhead like `margin`
     /// rather than something the cap should spend a slot on.
@@ -462,6 +465,7 @@ pub fn resolve_plan(
                 host_gb: Some(0.0),
                 cache_gb: 0.0,
                 holds_cache: false,
+                cache_flag: "-cram",
                 // Reserved overhead, not a scheduled unit: see the field's docs.
                 occupies_slot: false,
             });
@@ -470,13 +474,10 @@ pub fn resolve_plan(
         // A llama.cpp server holds a host prompt cache whether or not the command
         // says so. Whether the *size* is declared decides both the number used and
         // whether a `-cram` suggestion could help this entry.
-        let holds_cache = matches!(
-            record.model_type,
-            ModelType::Llm | ModelType::Embed | ModelType::Rerank
-        );
-        let declared_cache = crate::model::declared_cache_ram_gb(&record.cmd);
+        let cache = crate::model::host_cache(&record.cmd, record.model_type);
+        let holds_cache = cache.holds;
         let cache_gb = if holds_cache {
-            declared_cache.unwrap_or(policy.host_cache_gb)
+            cache.declared_gb.unwrap_or(policy.host_cache_gb)
         } else {
             0.0
         };
@@ -492,6 +493,7 @@ pub fn resolve_plan(
             host_gb,
             cache_gb,
             holds_cache,
+            cache_flag: cache.flag,
             occupies_slot: true,
         });
     }
@@ -1135,7 +1137,11 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
         if policy.roles.aux.is_empty() {
             matches!(
                 model.model_type,
-                ModelType::Embed | ModelType::Rerank | ModelType::Stt | ModelType::TtsProxy
+                ModelType::Embed
+                    | ModelType::Rerank
+                    | ModelType::Stt
+                    | ModelType::Tts
+                    | ModelType::TtsProxy
             )
         } else {
             policy.roles.aux.contains(&model.id)
@@ -1804,6 +1810,20 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
                 }
                 None => String::new(),
             };
+            // Gufo LLMs size the same cache under their own flag, in bytes.
+            let gufo_note = match cram_gb {
+                Some(gb)
+                    if models
+                        .iter()
+                        .any(|model| model.holds_cache && model.cache_flag == "--cache-ram-bytes") =>
+                {
+                    format!(
+                        " On a Gufo LLM the same cap is `--cache-ram-bytes {}`.",
+                        cram_mib(gb) * 1024 * 1024
+                    )
+                }
+                _ => String::new(),
+            };
             let advice = format!(
                 "{} of the {} declared sets cost more HOST RAM than the {host_ceiling:.1} GB \
                  ceiling, {listed}. The GPU fit is unaffected; the risk is the host OOM killer picking a \
@@ -1826,7 +1846,7 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
                          new number. Or raise `host_budget`, or set \
                          `on_host_overflow = \"exclude\"` to leave those sets out",
                         cram_mib(gb)
-                    ),
+                    ) + &gufo_note,
                     None =>
                         "No `-cram` value fixes this: the overrun is in memory that was \
                          measured, not in the prompt caches. Declare fewer co-resident models \
@@ -2141,6 +2161,7 @@ mod tests {
             host_gb: None,
             cache_gb: 0.0,
             holds_cache: false,
+            cache_flag: "-cram",
             occupies_slot: true,
             id: id.to_string(),
             model_type,
@@ -2178,6 +2199,7 @@ mod tests {
             host_gb: Some(host),
             cache_gb: 8.0,
             holds_cache: true,
+            cache_flag: "-cram",
             occupies_slot: true,
             id: id.to_string(),
             model_type: ModelType::Llm,
@@ -2309,6 +2331,7 @@ mod tests {
             host_gb: Some(1.0),
             cache_gb: 0.0,
             holds_cache: false,
+            cache_flag: "-cram",
             occupies_slot: true,
             id: id.to_string(),
             model_type: ModelType::Image,
@@ -2366,6 +2389,7 @@ mod tests {
             host_gb: Some(1.0),
             cache_gb: if cache { 8.0 } else { 0.0 },
             holds_cache: cache,
+            cache_flag: "-cram",
             occupies_slot: slot,
             id: id.to_string(),
             model_type: kind,
@@ -2684,6 +2708,7 @@ mod tests {
             host_gb: Some(20.0),
             cache_gb: 0.0,
             holds_cache: false,
+            cache_flag: "-cram",
             occupies_slot: true,
             id: id.to_string(),
             model_type: ModelType::Image,
