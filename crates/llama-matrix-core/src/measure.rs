@@ -972,14 +972,58 @@ fn store_measurement(
 /// occupancy, so they need no quiet box.
 pub fn refresh_box(store: &Store) -> Result<BoxMeta> {
     let gpu = platform::detect().context("reading the box needs a GPU sensor")?;
-    let mut meta = store.read_box()?;
-    meta.detected_total = Some(round2(gpu.total_gb()?));
-    meta.vram_total = gpu.dedicated_gb().map(round2);
-    if let Some(host) = platform::host_memory() {
-        meta.host_total = Some(round2(host.total_gb));
+    let detected = Some(round2(gpu.total_gb()?));
+    let vram = gpu.dedicated_gb().map(round2);
+    let host = platform::host_memory().map(|host| round2(host.total_gb));
+    record_totals(store, detected, vram, host)
+}
+
+/// Set the sensor totals in `_box.json`; an unreadable host total keeps the recorded
+/// one. The file is rewritten only when a total changes: a no-op run that restamped
+/// `written_by` would dirty a committed store after every upgrade.
+fn record_totals(
+    store: &Store,
+    detected: Option<f64>,
+    vram: Option<f64>,
+    host: Option<f64>,
+) -> Result<BoxMeta> {
+    let meta = store.read_box()?;
+    let mut updated = meta.clone();
+    updated.detected_total = detected;
+    updated.vram_total = vram;
+    if host.is_some() {
+        updated.host_total = host;
     }
-    store.write_box(&meta)?;
-    Ok(meta)
+    if (updated.detected_total, updated.vram_total, updated.host_total)
+        != (meta.detected_total, meta.vram_total, meta.host_total)
+    {
+        store.write_box(&updated)?;
+    }
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod box_totals_tests {
+    use super::*;
+
+    /// `measure --box-only` with nothing changed restamped `written_by`, so a
+    /// committed store went dirty after every upgrade while the command said
+    /// "unchanged". Observed under 2.2.1.
+    #[test]
+    fn an_unchanged_box_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("_box.json");
+        let text = "{\n  \"baseline\": 0.16,\n  \"detected_total\": 111.48,\n  \"vram_total\": 96.0,\n  \"host_total\": 30.97,\n  \"written_by\": \"0.1.0\"\n}\n";
+        std::fs::write(&path, text).unwrap();
+        let store = Store::new(dir.path());
+        record_totals(&store, Some(111.48), Some(96.0), Some(30.97)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // A changed total is written, and the measured figures survive.
+        let updated = record_totals(&store, Some(111.48), None, Some(30.97)).unwrap();
+        assert_eq!(updated.vram_total, None);
+        assert_eq!(store.read_box().unwrap().baseline, 0.16);
+    }
 }
 
 /// Run the sweep. Detects the GPU (errors if none - measure needs a sensor).
