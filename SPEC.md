@@ -320,7 +320,7 @@ property of `(model, box)`, so they must not travel with the weights).
   "vram_total": 96.0,         // GB dedicated VRAM, only where the pool also spans GTT (AMD); omitted otherwise
   "host_total": 31.7,         // GB host RAM on the box (§7.4); omitted where unreadable
   "host_baseline": 4.2,       // GB host RAM held with nothing loaded (§7.4)
-  "date": "2026-01-01",       // last sweep
+  "date": "2026-01-01",       // last sweep (`measure --box-only` leaves it; it rewrites `written_by`)
   "additivity_check": { "combo": ["a","b","c"], "predicted": 73.15, "measured": 73.15, "error": 0.0 },
                               // written by `validate` (§7.5); absent until it has run
   "written_by": "2.0.0"       // the llama-matrix version that last wrote the store

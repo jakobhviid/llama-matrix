@@ -47,6 +47,7 @@ Two phases:
 # Homebrew (macOS + Linux):
 brew trust --tap jakobhviid/tap   # once: Homebrew 6 and later load a third-party tap only when trusted
 brew install jakobhviid/tap/llama-matrix
+brew update && brew upgrade llama-matrix   # later: update first, or a fresh release may not be seen yet
 
 # …or a prebuilt binary - no compiler, Homebrew, or root required:
 curl -fsSL https://raw.githubusercontent.com/jakobhviid/llama-matrix/main/install.sh | sh

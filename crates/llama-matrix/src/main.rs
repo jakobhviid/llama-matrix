@@ -703,17 +703,32 @@ fn cmd_setup(config: Option<String>, endpoint: Option<String>, json: bool) -> Re
 /// `measure --box-only`: re-read the box's totals without loading anything.
 fn cmd_measure_box(json: bool) -> Result<()> {
     let store = open_store(&std::env::current_dir()?, json)?;
+    let before = store.read_box()?;
     let meta = llama_matrix_core::measure::refresh_box(&store)?;
     if json {
         println!("{}", serde_json::to_string(&meta)?);
         return Ok(());
     }
-    let gb = |value: Option<f64>| value.map_or("unreadable".to_string(), |v| format!("{v:.2} GB"));
-    ui::ok(&format!(
-        "box totals recorded in {}: GPU pool {}, dedicated VRAM {}, host RAM {}",
-        store.dir().join("_box.json").display(),
+    let gb = |value: Option<f64>| value.map_or("none".to_string(), |v| format!("{v:.2}"));
+    let changed: Vec<String> = [
+        ("detected_total", before.detected_total, meta.detected_total),
+        ("vram_total", before.vram_total, meta.vram_total),
+        ("host_total", before.host_total, meta.host_total),
+    ]
+    .into_iter()
+    .filter(|(_, was, is)| was != is)
+    .map(|(key, was, is)| format!("{key}: {} -> {}", gb(was), gb(is)))
+    .collect();
+    let path = store.dir().join("_box.json");
+    if changed.is_empty() {
+        ui::ok(&format!("box totals unchanged in {}", path.display()));
+    } else {
+        ui::ok(&format!("box totals updated in {}: {}", path.display(), changed.join(", ")));
+    }
+    ui::info(&format!(
+        "GPU pool {} GB, dedicated VRAM {}, host RAM {} GB",
         gb(meta.detected_total),
-        meta.vram_total.map_or("no VRAM/GTT split".to_string(), |v| format!("{v:.2} GB")),
+        meta.vram_total.map_or("none (no VRAM/GTT split)".to_string(), |v| format!("{v:.2} GB")),
         gb(meta.host_total)
     ));
     Ok(())
