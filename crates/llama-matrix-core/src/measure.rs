@@ -208,6 +208,19 @@ pub struct Remeasured {
 }
 
 impl Remeasured {
+    /// Do the two readings differ by exactly the ratio between decimal GB (10^9
+    /// bytes) and this tool's GB (2^30 bytes)? That is a figure recorded in the other
+    /// unit, usually by hand, not a disagreement between two measurements.
+    pub fn unit_mismatch(&self) -> bool {
+        const RATIO: f64 = 1_073_741_824.0 / 1_000_000_000.0;
+        let (low, high) = if self.previous < self.current {
+            (self.previous, self.current)
+        } else {
+            (self.current, self.previous)
+        };
+        low > 0.0 && (high / low - RATIO).abs() < 0.002
+    }
+
     /// Do two footprints of the same `(model, param-hash)` disagree by enough to be
     /// worth an operator's attention?
     fn disagree(previous: f64, current: f64) -> bool {
@@ -1343,15 +1356,18 @@ pub fn sweep(
                                 _ => None,
                             };
                             let load_total = round2(used - model_baseline);
-                            let (d_total, load_total) = match reserved {
-                                Some(Ok(pool)) => (round2(load_total + pool), Some(load_total)),
-                                _ => (load_total, None),
+                            let (d_total, load_total, pool_source) = match reserved {
+                                Some(Ok((pool, source))) => {
+                                    (round2(load_total + pool), Some(load_total), Some(source.to_string()))
+                                }
+                                _ => (load_total, None, None),
                             };
                             let peak = trigger_peak.max(settled.peak) - model_baseline;
                             let measurement = Measurement {
                                 status: "ok".to_string(),
                                 d_total,
                                 load_total,
+                                pool_source,
                                 abs_total: round2(used),
                                 d_vram,
                                 d_gtt,
@@ -1382,7 +1398,8 @@ pub fn sweep(
                                     });
                                 }
                             }
-                            if let (true, Some(ratio), Some(weights)) = (
+                            if let (true, true, Some(ratio), Some(weights)) = (
+                                crate::model::weight_floor_applies(&record.cmd),
                                 measurement.below_weight_floor(),
                                 measurement.weight_ratio(),
                                 weights,
@@ -1731,7 +1748,7 @@ fn gufo_served_name<'a>(cmd: &'a str, id: &'a str) -> &'a str {
 /// Read from the server's `/metrics` gauge, else from the `load_completed` line in
 /// llama-swap's upstream log buffer, for models that publish no gauge. `Err` names
 /// what was tried when neither answered.
-fn gufo_reserved_state(endpoint: &str, id: &str, cmd: &str) -> Result<f64, String> {
+fn gufo_reserved_state(endpoint: &str, id: &str, cmd: &str) -> Result<(f64, &'static str), String> {
     let agent = ureq::builder().timeout(Duration::from_secs(5)).build();
     let gauge = agent
         .get(&format!("{endpoint}/upstream/{id}/metrics"))
@@ -1740,7 +1757,7 @@ fn gufo_reserved_state(endpoint: &str, id: &str, cmd: &str) -> Result<f64, Strin
         .and_then(|response| response.into_string().ok())
         .and_then(|body| parse_state_gauge(&body));
     if let Some(bytes) = gauge {
-        return Ok(bytes / platform::BYTES_PER_GIB);
+        return Ok((bytes / platform::BYTES_PER_GIB, "gauge"));
     }
     // The stream stays open, so read what the buffer holds and stop at the timeout.
     let stream = ureq::builder().timeout_read(Duration::from_secs(3)).build();
@@ -1750,7 +1767,7 @@ fn gufo_reserved_state(endpoint: &str, id: &str, cmd: &str) -> Result<f64, Strin
     }
     let served_name = gufo_served_name(cmd, id);
     parse_load_line(&String::from_utf8_lossy(&log), served_name)
-        .map(|mib| mib / 1024.0)
+        .map(|mib| (mib / 1024.0, "load_line"))
         .ok_or_else(|| {
             format!(
                 "Gufo reserves session state at load and maps it only as sessions fill, and \
@@ -2304,5 +2321,20 @@ mod tests {
         assert_eq!(first_voice(&voices).as_deref(), Some("vivian"));
         assert_eq!(first_voice(&serde_json::json!(["a", "b"])).as_deref(), Some("a"));
         assert_eq!(first_voice(&serde_json::json!({"data": []})), None);
+    }
+
+    /// A hand-set figure in decimal GB read as a disagreement with every fresh
+    /// measurement of it: 7.54 against 7.02, which is 7.54e9 bytes in both.
+    #[test]
+    fn a_decimal_gb_figure_reads_as_a_unit_mismatch() {
+        let pair = |previous: f64, current: f64| Remeasured {
+            id: "m".into(),
+            previous,
+            current,
+            previous_measured_at: String::new(),
+        };
+        assert!(pair(7.54, 7.02).unit_mismatch());
+        assert!(pair(23.20, 24.92).unit_mismatch());
+        assert!(!pair(7.54, 7.30).unit_mismatch());
     }
 }

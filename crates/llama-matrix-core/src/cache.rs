@@ -97,6 +97,11 @@ pub struct Measurement {
     /// `d_total` is this plus the reserved pool. Absent where the two are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_total: Option<f64>,
+    /// Where the pool `d_total` adds to `load_total` was read: `gauge` (the
+    /// server's `gufo_shared_state_bytes`) or `load_line` (its `load_completed` log
+    /// line). Absent with `load_total`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub d_vram: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -4,7 +4,7 @@ Deliberately deferred work, and the reasons. **Nothing here describes shipped
 behaviour** - that lives in `README.md`, `WORKFLOWS.md`, `SPEC.md`, `ARCHITECTURE.md`
 and `PRINCIPLES.md`. An item that gets built leaves this file.
 
-The v1 build is intentionally conservative: it never OOMs, at the cost of leaving some
+The plan is intentionally conservative: it never OOMs, at the cost of leaving some
 headroom on the table. Most items below trade that conservatism for tighter packing.
 Compiled into `--llm`.
 
@@ -12,30 +12,44 @@ Compiled into `--llm`.
 
 Roughly in order of value-to-effort:
 
-### Per-variant packs
+### Validate a combination the capacity pools admit
 
-A unit that alternates (`(a | b)`) is reserved at its largest member's footprint in
-every pack it joins, because the matrix must be safe for whichever one llama-swap loads.
-Where the members differ in size that leaves headroom on the table: a pack holding the
-smaller variant could have taken another model. Enumerating packs **per variant** rather
-than per unit recovers it, at the cost of multiplying the set count by the alternation
-width - so it trades directly against the 1000-combination cap and `MAX_PACKS`, and is
-only worth it where variants differ enough to unlock a real combination.
+`validate` takes the tightest combination the matrix knapsack finds, under either
+router, and `--set` accepts only a matrix set name. Under the capacity router there
+are no set names, and the binding claim is a different one: the fullest combination
+llama-swap would admit under **every** pool (`gpu`, `ram`, `models`, `caches`, the
+group pools), from the usages written, MiB rounding included. Choose that
+combination from the capacity plan, and let `--set` take an explicit list of model
+ids, so an operator can put a specific worry on the device without switching
+routers.
 
-### Knapsack LLM units and images *together*
+### `measure --store <dir>`
 
-Images currently take the headroom the LLM knapsack left rather than competing for it,
-so the builder will never trade an LLM away to fit two image servers. The general form
-needs maximal groups over the union of both, and a careful look at the combination count
-that produces.
+The store is always `measurements/` beside `llama-matrix.toml`. Measuring into a
+scratch store would let a trial sweep (new flags, a candidate model, a different
+`probe_image_size`) be taken and compared without mixing its entries into the store
+every build reads, and `build` would need the same flag to plan from it. The store is
+keyed by param-hash, so what is open is how a scratch store is merged back, not how
+it is read.
 
-### Check the host budget per set, not all-or-nothing
+### Confirm the reload landed
+
+`apply`'s liveness check proves llama-swap still answers, not that it accepted the new
+config: a rejected config leaves the old one live and still serving. llama-swap's log
+says which, and under the capacity router the first eviction prints the `capacity:`
+line. `measure` already reads `/logs/stream/upstream` for Gufo; reading the proxy's
+own log after the write would turn "check the log" into a reported result.
+
+### Check the host budget per model, not all-or-nothing
 
 One model without a `d_host` disables the host dimension for the whole plan, on the
 reasoning that a partial sum is not a smaller answer but a wrong one. That reasoning is
-right about a *set* and wrong about a *plan*: a set whose members all have `d_host` can
-be totalled exactly, whatever some other set is missing. Check those, skip the rest, and
-say how many were skipped and why.
+right about one combination and wrong about a plan. Under the capacity router the
+model with no `d_host` could be charged the whole `ram` pool (alone on the host axis,
+the same treatment an unmeasured model gets on every axis) while the pool still binds
+everyone else; under the matrix router a set whose members all have `d_host` can be
+totalled exactly, whatever another set is missing. Check what can be checked and say
+what was skipped and why.
 
 Not hypothetical. On the reference box two models were re-measured under new
 param-hashes, and the host check - the whole feature - silently stopped applying to the
@@ -44,11 +58,12 @@ the thing most likely to catch an OOM.
 
 ### Size `-cram` per model from observed prompts
 
-The prescription solves one equation with one unknown, so it names a uniform floor. The
-real answer is heterogeneous by a wide margin: on the reference box an embedder and a
-reranker with largest observed prompts of 2,263 and 9,275 tokens were each reserving the
-8 GiB default, and pinning those two to 512 MiB freed 15 GiB, which is what let the LLMs
-run at 2560 rather than 1792.
+The matrix plan's prescription solves one equation with one unknown, so it names a
+uniform floor; the capacity plan names no value at all. The real answer is
+heterogeneous by a wide margin: on the reference box an embedder and a reranker with
+largest observed prompts of 2,263 and 9,275 tokens were each reserving the 8 GiB
+default, and pinning those two to 512 MiB freed 15 GiB, which is what let the LLMs run
+at 2560 rather than 1792.
 
 The data exists and its shape is known. `GET /api/metrics/activity` returns
 `tokens.input_tokens` per request with `tokens.cache_tokens` beside it, so a per-model
@@ -59,7 +74,7 @@ the long prompts that would have overflowed the cache arrived with `cache_tokens
 meaning they were not being served from it and sizing to hold them buys nothing.
 
 What is missing beyond the read is the conversion from tokens to gigabytes, which needs
-KV bytes per token and therefore something model-specific the tool does not have today.
+KV bytes per token and therefore something model-specific the tool does not have.
 Until then it is an *advisory* feature: report the observed distribution per model
 beside the cache each is holding, and let the operator do the last step.
 
@@ -67,34 +82,12 @@ beside the cache each is holding, and let the operator do the last step.
 
 `load_s` is time to `ready`, and for a lazily-allocating backend that is not the time to
 get it serving: a diffusion server is ready in about two seconds and finishes allocating
-minutes later. `await_allocation` already knows the trigger's duration and throws it
-away.
+minutes later. `await_allocation` knows the trigger's duration and throws it away.
 
 Recording it would put two existing decisions on data instead of an anecdote. The
 `image` eviction tier sits above the service tiers on the argument that `ready`
 understates it, and generation-peak budgeting is justified by a gap the store measures
 only indirectly. Both would then cite a number the tool collected.
-
-### Report the trade curve, not one point of it
-
-Two knobs are chosen by walking a curve with a cliff in it, and the tool reports a single
-point on each. Measured on the reference box:
-
-| `-cram` | packs | excluded for host |
-|---|---|---|
-| 2560 | 294 | 0 |
-| 3072 | 284 | 10 |
-| 3584 | 154 | 140 |
-| 4096 | 64 | 230 |
-
-and separately a cardinality cap does not move the clean threshold but changes how many
-sets exceed it (cap 5 at 3072 excludes 10; cap 6 excludes 29), so comparing thresholds
-shows nothing and only the grid does. Both are documented as manual sweeps (SPEC §1.4,
-WORKFLOWS Loop 6), which is fine as far as it goes and is exactly the kind of thing a
-pure, fast `build` could do for itself: re-solve at two or three points and print the
-shape. The cost is running the knapsack several times, which is cheap, and the risk is
-turning one number into a table nobody reads, which is why it is deferred rather than
-obvious.
 
 ### Custom binary→type rules
 
@@ -110,17 +103,17 @@ heuristic, so a reduction strategy needs zero hand-declaration for common roster
 
 ### Context-parametric footprints
 
-Measure a model at several `-c` values to get a KV slope, then re-target the matrix for
-a different serving context without re-measuring, and answer "does pack Y still fit if I
-bump X to 128k?"
+Measure a model at several `-c` values to get a KV slope, then re-plan for a different
+serving context without re-measuring, and answer "does X still fit beside Y if I bump X
+to 128k?"
 
-### Advise which change unlocks a *specific* pack
+### Advise which change unlocks a *specific* combination
 
 Reporting every cheaper measured configuration is one thing; naming the one that matters
-is another. *"Switching this model to its measured 26.96 GB configuration would let pack
-Y hold one more model"* means re-running the knapsack per candidate swap and reporting
-only swaps that change the pack set. More expensive, and only useful to an operator
-already at the ceiling.
+is another. *"Switching this model to its measured 26.96 GB configuration would let it
+stay resident beside Y"* means re-running the fit per candidate swap and reporting only
+swaps that change what can be resident together. More expensive, and only useful to an
+operator already at the ceiling.
 
 ### evict_cost from recency
 
@@ -131,13 +124,13 @@ from real request recency, layered over the static tiers rather than replacing t
 the operator's declared priorities still win.
 
 **Recency is the load-bearing half, and reload latency alone is a trap.** The store
-already holds `load_s`, so pricing each model by what it costs to reload looks like
-the obvious move. It is not: llama-swap evicts whatever is cheapest to evict, so a
-large slow model becomes permanently unevictable. Concretely, with
-`glm-4.5-air` (74 GB, 100 s) and `gemma-4-26b` (24 GB, 22 s) resident and a third
-model requested, the solver always drops gemma, and it will keep doing so however
-long glm has sat idle. The flat tier that exists today does not have this problem,
-so latency-derived costs would be a regression.
+holds `load_s`, so pricing each model by what it costs to reload looks like the
+obvious move. It is not: llama-swap evicts whatever is cheapest to evict, so a large
+slow model becomes permanently unevictable. Concretely, with `glm-4.5-air` (74 GB,
+100 s) and `gemma-4-26b` (24 GB, 22 s) resident and a third model requested,
+llama-swap always drops gemma, and it will keep doing so however long glm has sat
+idle. The type tiers do not have this problem, so latency-derived costs would be a
+regression.
 
 The right shape is the product:
 
@@ -148,7 +141,7 @@ keep(M) ≈ decay(time since M was last requested) × reload_seconds(M)
 probability of being wrong × cost of being wrong, floored at 1. Latency alone
 assumes the probability is uniform; recency alone assumes the latency is, and on
 the reference box that is wrong by 50x (1 s to 100 s). The product also retires
-the `Σ image costs + 1` derivation, because an idle image pool decays to 1 on its
+the `Σ image costs + 1` derivation, because an idle image server decays to 1 on its
 own.
 
 Two things to settle before any of it:
@@ -156,17 +149,17 @@ Two things to settle before any of it:
 - **Config churn.** Costs that track traffic have to be rewritten on a timer, and
   each rewrite hot-reloads llama-swap. Whether a reload preserves residency decides
   whether this is viable at all: if it evicts, the cure thrashes worse than the
-  disease. Not documented in the llama-swap README shipped in the image (v251);
-  verify on a quiet box first.
-- **`drift` stops meaning "someone changed something".** Worth fixing regardless:
-  split it into *the declared sets differ* (structural, actionable) and *only the
-  weights differ* (expected). Then a cost refresh is invisible to drift and a real
-  config change still shows.
+  disease. Unverified; test on a quiet box first.
+- **What `drift` should call in sync.** `drift` lists each differing entry, so a cost
+  refresh shows up as `evict_cost` lines only, but it still reads as out of sync.
+  Derived costs need `drift` to tell *the pools or sets differ* (structural,
+  actionable) from *only the costs differ* (expected), so a refresh is quiet and a
+  real config change still shows.
 
 Plus the obvious guard: an explicit `[evict_costs.models]` pin must still win, or a
 busy hour overrides a deliberate decision.
 
-The data source exists. `GET /api/metrics/activity` (llama-swap v251) returns
+The data source exists. `GET /api/metrics/activity` (llama-swap v251+) returns
 per-request records carrying what this needs:
 
 ```json
@@ -179,13 +172,14 @@ So the open questions are design, not discovery: how far back to look, how to de
 recency into a weight, and how to combine it with a declared tier without letting a
 busy hour override a deliberate `[evict_costs.models]` pin. The one that has to be
 settled first: derived costs change whenever traffic does, which turns `build` from
-pure-over-the-store into pure-over-the-store-and-a-time-window, so `drift` would
-report a difference after nothing but usage.
+pure-over-the-store into pure-over-the-store-and-a-time-window.
 
 ### Dynamic margin
 
-Scale the safety margin per-combo (more co-resident models → more compute-buffer slack),
-or from this box's measured additivity error, instead of a flat value.
+Scale the safety margin with how many models are resident (more co-resident models →
+more compute-buffer slack; under the capacity router that is a per-model surcharge on
+`gpu` usage, since a pool is linear), or derive it from this box's measured
+additivity error, instead of a flat value.
 
 `validate` supplies the measurement it would scale from (SPEC §7.5), and the first
 readings on the reference box are tight and *negative*. That is **not** a licence to
@@ -197,15 +191,14 @@ box's own error rather than a constant, and require several validations first.
 
 ### Generation-peak budgeting
 
-Fit against `max(d_total, peak_total)` under a policy knob, so a diffusion step's
+Plan against `max(d_total, peak_total)` under a policy knob, so a diffusion step's
 transient allocation is budgeted when co-running near the ceiling. `peak_total` is in
-the store (SPEC §2), so the work is in the fit predicate and a policy knob, not in
-measurement.
+the store (SPEC §2), so the work is in the plan and a policy knob, not in measurement.
 
 Deferred on the numbers: the peak sits 3-7% above the resident footprint (SPEC §2),
-several times inside the default 4.0 GB `margin`, and only one image pool is ever
-co-resident. It becomes worth doing if `margin` is tuned close to zero, or if a
-backend turns up whose peak is a larger fraction of its footprint.
+several times inside the default 4.0 GB `margin`. It becomes worth doing if `margin` is
+tuned close to zero, or if a backend turns up whose peak is a larger fraction of its
+footprint.
 
 ### More platform backends
 
@@ -213,23 +206,16 @@ backend turns up whose peak is a larger fraction of its footprint.
 
 ### Multi-GPU / multi-node
 
-A single unified pool today; discrete or multi-GPU makes the knapsack multi-dimensional
-(per-device budgets), the Multi-Choice Multi-Dimensional Knapsack. A larger change to
-the fit predicate and emission.
-
-### Readable output (short vars / set names)
-
-Mint the reserved `vars` aliases (and/or shorter set names) so the block reads
-`+g_gemma` rather than `+g_gemma_4_26b_a4b_q4qat`. Cosmetic; full ids work as-is on
-llama-swap v243+. Blocked on documentation rather than effort: the `vars:` syntax is not
-in the README shipped in the llama-swap image (checked against v251), and guessing at it
-would risk emitting a block a live server rejects, which is the one thing `apply` exists
-to avoid. Confirm the syntax upstream first, then this is small. Shorter
-*set names* need no upstream knowledge and are separable.
+The NVIDIA backend sums every visible GPU into one pool, which over-states what any one
+model can use. Per-device budgets fit the capacity router naturally (one pool per
+device, each model using the device its command places it on), but they need a
+per-device reading in `measure` and a per-device footprint in the store. Under the
+matrix router the same change makes the knapsack multi-dimensional (the Multi-Choice
+Multi-Dimensional Knapsack).
 
 ### Per-pool VRAM/GTT split beyond AMD
 
-A per-pool read for the backends that report no split today, and a consumer for it -
+A per-pool read for the backends that report no split, and a consumer for it -
 `build` uses only `d_total`, so the split is recorded for insight and to feed
 *multi-GPU / multi-node*'s per-device budgets.
 
@@ -237,23 +223,63 @@ A per-pool read for the backends that report no split today, and a consumer for 
 
 (house guidelines D6). The remaining provisioning glue in `main.rs` - the legacy-store
 migration decision in `open_store`, and `prune` / `setup` discovery - could follow
-`resolve_plan` into the library, so a second frontend never has to reimplement it.
+`Planned::resolve` into the library, so a second frontend never has to reimplement it.
+
+### Matrix router only
+
+These improve the deprecated matrix router and are worth doing only while it is
+supported. The capacity router has no sets to enumerate, so none of them applies to it.
+
+- **Per-variant packs.** A unit that alternates (`(a | b)`) is reserved at its largest
+  member's footprint in every pack it joins. Enumerating packs **per variant** would
+  recover the headroom where members differ in size, at the cost of multiplying the
+  set count by the alternation width, against the 1024-pack bound.
+- **Knapsack LLM units and images *together*.** Images take the headroom the LLM
+  knapsack left rather than competing for it, so the matrix plan never trades an LLM
+  away to fit two image servers. The general form needs maximal groups over the union
+  of both, and a careful look at the combination count that produces.
+- **Report the trade curve, not one point of it.** `-cram` and the cardinality caps
+  are chosen by walking a curve with a cliff in it (SPEC §1.4.1), and the plan reports
+  a single point on each. A pure `build` could re-solve at two or three points and
+  print the shape; the risk is turning one number into a table nobody reads.
+- **Readable output (short vars / set names).** Mint `vars` aliases (and/or shorter set
+  names) so the block reads `+g_gemma` rather than `+g_gemma_4_26b_a4b_q4qat`. Cosmetic;
+  full ids work as-is on llama-swap v243+. The `vars:` syntax is not in the README
+  shipped in the llama-swap image (checked against v251), and guessing at it would risk
+  writing a block a live server rejects. Shorter *set names* need no upstream knowledge.
 
 ## Premise risk (track this)
 
-llama-swap is very actively developed - the matrix engine changed across multiple
-releases in a single week around our reference point. The tool's premise is that the
-solver has **no memory awareness**; that holds today (the config schema has no
-memory/budget keys). If upstream ever adds VRAM auto-detection or a memory-aware
-solver, llama-matrix's **build** half could become redundant - but the **measure**
-half (real per-model footprints + a fit-proof) keeps standalone value regardless.
-Mitigation: pin and test against a known llama-swap version range, and watch releases
-plus the Groups-V2 discussion for memory-awareness landing.
+**Additivity is the premise, and it is unvalidated until `validate` says otherwise.**
+Every footprint is measured alone and the plan adds them: the capacity router sums
+usages against a pool by construction, and a matrix set is a sum. If models together
+hold more than their solo footprints (allocator fragmentation, a shared buffer, a
+per-process driver reservation), every combination sits closer to the ceiling than
+the plan says. Two readings on the reference box came out slightly negative (SPEC
+§7.5), which is evidence for one box, one backend mix and one load order, not a
+general result. `margin` is what absorbs the gap, and only `validate` measures it.
+
+**llama-swap's eviction search is bounded.** The capacity router searches at most
+100k nodes from a greedy seed, so on a wide roster the eviction plan it picks is a
+good one rather than provably the one with the lowest summed `evict_cost`; its log
+line says `search_limited` when that happened. llama-matrix does not read that line,
+and how llama-swap behaves when the bound is reached on a wide roster is untested
+here.
+
+**llama-swap moves fast.** Routing moved under `routing.router`, the capacity router
+arrived in v267, and the matrix solver changed across several releases in a short
+span. The tool's premise is that llama-swap does not **measure**: its routers take
+the numbers they are given. If upstream gains its own footprint measurement or VRAM
+auto-detection, llama-matrix's **build** half could become redundant - but the
+**measure** half (real per-model footprints on this box, and the additivity check)
+keeps standalone value regardless. Mitigation: `apply` refuses a llama-swap too old
+for the router; pin and test against a known version range, and watch releases for
+memory awareness landing.
 
 ## Non-goals
 
 - Managing the llama-swap install, quadlets, image builds, or model downloads.
-- Managing idle-TTL policy (residency is demand-driven via the matrix).
-- Emitting the legacy `groups:` engine (llama-matrix targets the memory-aware
-  `matrix:` engine only).
+- Managing idle-TTL policy (residency is demand-driven through llama-swap's router).
+- Emitting llama-swap's legacy top-level `matrix:` / `groups:` forms (both routers are
+  written under `routing.router`).
 - Inventing footprints for unmeasurable models (Principle #2).

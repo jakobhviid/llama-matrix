@@ -18,6 +18,7 @@ pub struct Status {
 /// `build` with no `--apply`/`--out`: the plan a bare `build` would print.
 #[derive(Serialize)]
 pub struct BuildPreview {
+    pub router: &'static str,
     pub budget: f64,
     pub ceiling: f64,
     pub packs: usize,
@@ -54,6 +55,7 @@ impl BuildPreview {
     /// The `--json` view of a freshly built plan.
     pub fn of(plan: &MatrixPlan) -> Self {
         Self {
+            router: "matrix",
             budget: plan.budget,
             ceiling: plan.ceiling,
             packs: plan.n_packs,
@@ -72,36 +74,86 @@ impl BuildPreview {
     }
 }
 
-/// `build --apply`: what the splice did.
+/// `build` with no `--apply`/`--out` under `router = "capacity"`: the pools and what
+/// each model is charged.
+#[derive(Serialize)]
+pub struct CapacityPreview {
+    pub router: &'static str,
+    pub budget: f64,
+    pub ceiling: f64,
+    pub pools: indexmap::IndexMap<String, i64>,
+    pub models: indexmap::IndexMap<String, crate::capacity::ModelCapacity>,
+    pub aux: Vec<String>,
+    pub aux_gpu_gb: f64,
+    pub aux_host_gb: f64,
+    /// Models charged every pool in full, so they only ever run alone.
+    pub alone: Vec<String>,
+    pub unconfirmed: Vec<String>,
+    pub host_ceiling: Option<f64>,
+    pub host_skipped: Option<String>,
+    pub cheaper: Vec<crate::build::Cheaper>,
+    pub warnings: Vec<String>,
+}
+
+impl CapacityPreview {
+    pub fn of(plan: &crate::capacity::CapacityPlan) -> Self {
+        Self {
+            router: "capacity",
+            budget: plan.budget,
+            ceiling: plan.ceiling,
+            pools: plan.pools.clone(),
+            models: plan.models.clone(),
+            aux: plan.aux.clone(),
+            aux_gpu_gb: plan.aux_gpu_gb,
+            aux_host_gb: plan.aux_host_gb,
+            alone: plan.alone.clone(),
+            unconfirmed: plan.unconfirmed.clone(),
+            host_ceiling: plan.host_ceiling,
+            host_skipped: plan.host_skipped.clone(),
+            cheaper: plan.cheaper.clone(),
+            warnings: plan.warnings.clone(),
+        }
+    }
+}
+
+/// `build --apply`: what the write did.
 #[derive(Serialize)]
 pub struct BuildApplied {
     pub applied: bool,
+    pub router: &'static str,
     pub backup: String,
     pub verified: bool,
     pub note: String,
-    pub packs: usize,
-    pub heavies: usize,
+    /// The running llama-swap's release number, when it could be read.
+    pub llama_swap_version: Option<u32>,
+    /// Legacy top-level keys the write removed (`matrix`, `groups`).
+    pub removed_legacy: Vec<String>,
+    /// How many models carry generated keys (capacity), or sets were declared (matrix).
+    pub models: usize,
     pub sets: usize,
-    /// As `BuildPreview::unconfirmed` - carried here too, so applying a matrix built
-    /// on unconfirmed footprints is visible in the machine-readable record of it.
+    /// Planned from a footprint whose allocation was never confirmed.
     pub unconfirmed: Vec<String>,
 }
 
-/// `build --out FILE`: where the block was written.
+/// `build --out FILE`: where the preview was written.
 #[derive(Serialize)]
 pub struct BuildWrote {
     pub wrote: String,
+    pub router: &'static str,
+    pub models: usize,
     pub sets: usize,
 }
 
-/// `drift`: the live matrix block vs a fresh build.
+/// `drift`: the live routing vs a fresh build, entry by entry.
 #[derive(Serialize)]
 pub struct Drift {
     pub in_sync: bool,
-    pub has_block: bool,
-    pub would_generate_sets: usize,
-    pub packs: usize,
-    pub heavies: usize,
+    pub router: &'static str,
+    /// Does the live config carry any routing this tool writes?
+    pub has_routing: bool,
+    /// Does it carry a legacy top-level `matrix:` that the next apply migrates?
+    pub legacy_matrix: bool,
+    pub changes: Vec<crate::drift::Change>,
     pub excluded: Vec<String>,
     pub unconfirmed: Vec<String>,
 }

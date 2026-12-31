@@ -27,7 +27,7 @@ fn crowded_roster(dir: &Path, count: usize, unconfirmed_aux: bool) {
     }
     config.push_str(&format!("  \"embed\":\n    cmd: \"{aux_cmd}\"\n"));
     fs::write(dir.join("config.yaml"), config).unwrap();
-    fs::write(dir.join("llama-matrix.toml"), "budget = 100.0\nmargin = 4.0\n").unwrap();
+    fs::write(dir.join("llama-matrix.toml"), "router = \"matrix\"\nbudget = 100.0\nmargin = 4.0\n").unwrap();
 
     let measurements = dir.join("measurements");
     fs::create_dir_all(&measurements).unwrap();
@@ -197,7 +197,7 @@ fn llm_beside_images(dir: &Path, group: bool) {
         config.push_str(&format!("  \"{id}\":\n    cmd: \"{}\"\n", image_cmd(id)));
     }
     fs::write(dir.join("config.yaml"), config).unwrap();
-    let mut policy = String::from("budget = 111.5\nmargin = 4.0\n");
+    let mut policy = String::from("router = \"matrix\"\nbudget = 111.5\nmargin = 4.0\n");
     if group {
         let members: Vec<String> = images.iter().map(|(id, _)| format!("\"{id}\"")).collect();
         policy.push_str(&format!("\n[groups]\nimages = [{}]\n", members.join(", ")));
@@ -320,7 +320,7 @@ fn a_gufo_prompt_cache_is_costed_from_its_own_flag() {
     .unwrap();
     fs::write(
         dir.path().join("llama-matrix.toml"),
-        "budget = 100.0\nmargin = 4.0\non_host_overflow = \"exclude\"\n",
+        "router = \"matrix\"\nbudget = 100.0\nmargin = 4.0\non_host_overflow = \"exclude\"\n",
     )
     .unwrap();
     let measurements = dir.path().join("measurements");
@@ -360,4 +360,20 @@ fn a_gufo_prompt_cache_is_costed_from_its_own_flag() {
         "chat with the two task servers fits the host: {}",
         sets.join("\n")
     );
+
+    // The capacity router charges the same cache: chat's `ram` is its 40 GB host
+    // footprint plus the 2.5 GiB its flag states, in MiB.
+    fs::write(
+        dir.path().join("llama-matrix.toml"),
+        "budget = 100.0\nmargin = 4.0\non_host_overflow = \"exclude\"\n",
+    )
+    .unwrap();
+    let output = Command::cargo_bin("llama-matrix")
+        .unwrap()
+        .current_dir(dir.path())
+        .arg("build")
+        .assert()
+        .success();
+    let preview = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+    assert!(preview.contains("ram: 43520"), "{preview}");
 }

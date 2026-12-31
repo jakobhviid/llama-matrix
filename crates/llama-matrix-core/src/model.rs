@@ -72,6 +72,16 @@ pub fn gufo_task(cmd: &str) -> Option<&str> {
     }
 }
 
+/// Does the weights-on-disk floor apply to this command? Not to a Gufo task server
+/// (`asr`, `tts`, `embedding`, `rerank`, `decision`): those load parts of what their
+/// command names off the GPU or on demand, so their footprint sits well below the
+/// files and the floor reports a correct reading as under-measured. Measured: a
+/// decision server at 23.2 GB against 31.6 GB of named weights, matching what Gufo
+/// itself reports on the device.
+pub fn weight_floor_applies(cmd: &str) -> bool {
+    gufo_task(cmd).is_none_or(|task| task == "llm")
+}
+
 /// Classify a model by the binary / flags in its command.
 pub fn type_from_cmd(cmd: &str) -> ModelType {
     if let Some(task) = gufo_task(cmd) {

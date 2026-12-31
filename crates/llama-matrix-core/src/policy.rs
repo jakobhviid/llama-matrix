@@ -17,16 +17,29 @@ pub fn default_probe_image_size() -> String {
     "1024x1024".to_string()
 }
 
-/// What to do when a generated set would exceed llama-swap's 1000-combination cap.
+/// What to do when the LLM roster has too many maximal packs to enumerate
+/// (`MAX_PACKS`, or the enumeration's work budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnOverflow {
-    /// Omit any set that exceeds the 1000-combination cap (a safe
-    /// under-declaration - dropping a combo never OOMs) and warn loudly.
+    /// Keep the packs enumerated so far (a safe under-declaration: a smaller matrix
+    /// never OOMs) and warn loudly.
     #[default]
     Group,
     /// Refuse to emit; the operator groups by hand.
     Error,
+}
+
+/// Which llama-swap router `build` writes the plan for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Router {
+    /// llama-swap's capacity router (v267+): pools, and each model's usage of them.
+    #[default]
+    Capacity,
+    /// llama-swap's matrix router: declared sets of models that may co-reside.
+    /// Deprecated in this tool, and still fully supported.
+    Matrix,
 }
 
 /// What `build` does with a declared set whose host-RAM cost exceeds the host
@@ -258,6 +271,8 @@ pub struct Policy {
     /// own value, and a build with no such cache takes `0`.
     pub host_cache_gb: f64,
     pub on_host_overflow: OnHostOverflow,
+    /// The llama-swap router to write for.
+    pub router: Router,
     /// Cap on how many models a declared set may hold at once; `None` = no cap.
     ///
     /// A count is the one axis no budget in gigabytes can express. `budget`/`margin`
@@ -320,6 +335,7 @@ impl Default for Policy {
             host_margin: 4.0,
             host_cache_gb: 8.0,
             on_host_overflow: OnHostOverflow::Warn,
+            router: Router::Capacity,
             max_models_per_set: None,
             max_cache_holders_per_set: None,
             on_overflow: OnOverflow::Group,

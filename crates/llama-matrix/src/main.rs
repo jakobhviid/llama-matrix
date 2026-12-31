@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use llama_matrix_core::{
-    apply, build, cache, config as ls_config, matrix, policy::Policy, report, settings, ui,
+    apply, build, cache, config as ls_config, drift, plan::Planned, policy::Policy, report,
+    settings, ui,
 };
 
 mod completions;
@@ -29,7 +30,7 @@ const AFTER_HELP: &str = concat!(
 #[command(
     name = "llama-matrix",
     version,
-    about = "Measure llama-swap model footprints and build a co-residency matrix (never exceed VRAM).",
+    about = "Measure llama-swap model footprints and plan which models share the GPU: capacity pools by default, a co-residency matrix on request (never exceed VRAM).",
     after_help = AFTER_HELP,
     after_long_help = AFTER_HELP,
     disable_help_subcommand = true
@@ -75,10 +76,12 @@ enum Cmd {
         #[arg(long)]
         only: Option<String>,
     },
-    /// Build the `matrix:` block from measured footprints (pure; safe anytime).
+    /// Plan the routing from measured footprints (pure; safe anytime).
     ///
-    /// Collapses variants, runs the co-residency knapsack, and emits the block.
-    /// Prints by default; `--apply` splices it into config.yaml and verifies.
+    /// Under `router = "capacity"` (the default) it sizes llama-swap's capacity pools
+    /// and charges each model its footprint; under the deprecated `router = "matrix"`
+    /// it runs the co-residency knapsack and declares the sets. Prints by default;
+    /// `--apply` writes it into config.yaml under `routing.router` and verifies.
     Build {
         /// llama-swap config.yaml (default: from llama-matrix.toml, else ./config.yaml).
         #[arg(long)]
@@ -89,25 +92,26 @@ enum Cmd {
         /// Safety margin in GB (overrides the configured margin).
         #[arg(long)]
         margin: Option<f64>,
-        /// Splice the generated block into config.yaml (backup + liveness check + rollback).
+        /// Write the plan into config.yaml (version check + backup + liveness check + rollback).
         #[arg(long)]
         apply: bool,
-        /// With --apply, skip the post-write liveness check (pure backup + splice;
-        /// no network round-trip). llama-swap hot-reloads on its own.
+        /// With --apply, skip the post-write liveness check (backup and write only).
+        /// llama-swap hot-reloads on its own.
         #[arg(long)]
         no_verify: bool,
-        /// Write the generated block to a file instead of stdout.
+        /// Write the preview to a file instead of stdout.
         #[arg(long)]
         out: Option<String>,
     },
-    /// Show what's out of sync: current config's matrix vs what build would emit.
+    /// Show what's out of sync: the config's routing vs what build would write, entry by entry.
     Drift,
-    /// Load the tightest declared combination and check it really fits (GPU-touching).
+    /// Load the tightest combination that fits and check it really does (GPU-touching).
     ///
     /// Every footprint is measured alone and then summed. This is the step that tests
-    /// whether that sum holds: it loads one declared set for real and compares the
-    /// occupancy against the prediction. Requires the live config to declare the
-    /// combination, so run it after `build --apply`.
+    /// whether that sum holds: it loads the fullest combination the knapsack finds
+    /// (or one named set) for real and compares the occupancy against the prediction.
+    /// llama-swap must keep the members resident together, so run it after
+    /// `build --apply`.
     Validate {
         /// llama-swap config.yaml (default: from llama-matrix.toml / discovery).
         #[arg(long)]
@@ -115,7 +119,8 @@ enum Cmd {
         /// llama-swap base URL (default: from config, else http://localhost:8080).
         #[arg(long)]
         endpoint: Option<String>,
-        /// Test this declared set instead of the tightest one (e.g. `pack1`).
+        /// Test this set instead of the tightest one (a set name from the `build`
+        /// preview under `router = "matrix"`, e.g. `pack1`).
         #[arg(long = "set", value_name = "NAME")]
         set: Option<String>,
     },
@@ -332,7 +337,7 @@ fn open_store(config_dir: &Path, json: bool) -> Result<cache::Store> {
     Ok(store)
 }
 
-/// `drift` - compare the live config's matrix block to a fresh build (read-only).
+/// `drift` - compare the live config's routing to a fresh build, entry by entry (read-only).
 fn cmd_drift(json: bool) -> Result<()> {
     let policy = Policy::load(PathBuf::from("llama-matrix.toml"))?;
     let config_dir = std::env::current_dir()?;
@@ -349,54 +354,77 @@ fn cmd_drift(json: bool) -> Result<()> {
         return Ok(());
     }
 
-    let plan = build::resolve_plan(&config_path, &policy, None, &store)?;
-    let block = matrix::render(&plan);
+    let planned = Planned::resolve(&config_path, &policy, None, &store)?;
     let config_text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("reading {config_path}"))?;
-    let existing = apply::existing_block(&config_text);
-    // Compare what the block *declares*, not how it reads: the header comments carry
-    // live host figures that move with the box, and drift has to mean the declared
-    // combinations changed (apply::semantic_block).
-    let in_sync = existing
-        .as_deref()
-        .map(|current| apply::semantic_block(current) == apply::semantic_block(&block))
-        .unwrap_or(false);
+    // Both sides are reduced to `path = value` entries, so comments (which carry live
+    // host figures that move with the box) never count, and a difference is listed.
+    let live = drift::live_entries(&config_text)?;
+    let fresh = drift::fresh_entries(&planned.router_text(), &planned.model_lines())?;
+    let changes = drift::changes(&live, &fresh);
+    let has_routing = live.keys().any(|path| path.starts_with("routing.router"));
+    let legacy_matrix = live.keys().any(|path| path.starts_with("matrix."));
+    let in_sync = changes.is_empty();
 
     if json {
         let doc = report::Drift {
             in_sync,
-            has_block: existing.is_some(),
-            would_generate_sets: plan.sets.len(),
-            packs: plan.n_packs,
-            heavies: plan.n_heavies,
-            excluded: plan.excluded.clone(),
-            unconfirmed: plan.unconfirmed.clone(),
+            router: planned.router(),
+            has_routing,
+            legacy_matrix,
+            changes,
+            excluded: planned.excluded().to_vec(),
+            unconfirmed: planned.unconfirmed().to_vec(),
         };
         println!("{}", serde_json::to_string(&doc)?);
         return Ok(());
     }
 
     if in_sync {
-        ui::ok("in sync - the live matrix block matches a fresh build");
-    } else if existing.is_none() {
+        ui::ok(&format!("in sync: the live routing matches a fresh build ({})", planned.summary()));
+    } else if !has_routing && !legacy_matrix {
         ui::warn(&format!(
-            "no matrix block in {config_path} - run `llama-matrix build --apply` to add one ({} sets)",
-            plan.sets.len()
+            "no generated routing in {config_path}: run `llama-matrix build --apply` to add it ({})",
+            planned.summary()
         ));
     } else {
         ui::warn(&format!(
-            "drift - the live block differs from a fresh build ({} sets); run `llama-matrix build --apply`",
-            plan.sets.len()
+            "drift: {} entr{} differ from a fresh build; run `llama-matrix build --apply`",
+            changes.len(),
+            if changes.len() == 1 { "y" } else { "ies" }
         ));
+        if legacy_matrix {
+            ui::info(
+                "the live config carries a legacy top-level `matrix:`; the next `build --apply` \
+                 removes it and writes `routing.router`",
+            );
+        }
+        const SHOWN: usize = 40;
+        for change in changes.iter().take(SHOWN) {
+            let line = match (&change.live, &change.fresh) {
+                (Some(live), Some(fresh)) => format!("{}: {live} -> {fresh}", change.path),
+                (None, Some(fresh)) => format!("+ {}: {fresh}", change.path),
+                (Some(live), None) => format!("- {}: {live}", change.path),
+                (None, None) => change.path.clone(),
+            };
+            println!("    {line}");
+        }
+        if changes.len() > SHOWN {
+            println!("    ... and {} more (`--json` lists them all)", changes.len() - SHOWN);
+        }
     }
-    if !plan.excluded.is_empty() {
-        ui::info(&format!("{} model(s) unmeasured/excluded", plan.excluded.len()));
+    if !planned.excluded().is_empty() {
+        let what = match planned {
+            Planned::Capacity(_) => "unmeasured or too large for a pool: they run alone",
+            Planned::Matrix(_) => "unmeasured or excluded",
+        };
+        ui::info(&format!("{} model(s) {what}", planned.excluded().len()));
     }
-    if !plan.unconfirmed.is_empty() {
+    if !planned.unconfirmed().is_empty() {
         ui::warn(&format!(
             "{} footprint(s) unconfirmed (may be under-measured): run `llama-matrix build` to see \
-             the affected sets, or re-run `measure`",
-            plan.unconfirmed.len()
+             them, or re-run `measure`",
+            planned.unconfirmed().len()
         ));
     }
     Ok(())
@@ -757,6 +785,16 @@ fn cmd_measure(
             ));
         }
         for changed in &summary.changed {
+            if changed.unit_mismatch() {
+                ui::warn(&format!(
+                    "{}: re-measured {:.2} GB, against {:.2} GB stored on {}. The two differ by \
+                     exactly the ratio of decimal GB (10^9 bytes) to this tool's GB (2^30 \
+                     bytes), so the stored figure was recorded in decimal GB, likely by hand; \
+                     the fresh reading is in the store's unit",
+                    changed.id, changed.current, changed.previous, changed.previous_measured_at
+                ));
+                continue;
+            }
             ui::warn(&format!(
                 "{}: re-measured {:.2} GB, against {:.2} GB stored on {} for the same flags on \
                  this box - at most one of those is right; take a third reading before \
@@ -851,7 +889,7 @@ fn cmd_configure(action: ConfigureAction, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `build` - generate the matrix block from the measurement store + config.
+/// `build` - plan the routing from the measurement store + config.
 fn cmd_build(
     config: Option<String>,
     budget: Option<f64>,
@@ -881,184 +919,63 @@ fn cmd_build(
         );
     }
 
-    let plan = build::resolve_plan(&config_path, &policy, budget, &store)?;
-    let block = matrix::render(&plan);
+    let planned = Planned::resolve(&config_path, &policy, budget, &store)?;
 
     if !json {
-        for warning in &plan.warnings {
-            ui::warn(warning);
-        }
-        // Say plainly when the second budget was not checked. A matrix that fits the
-        // GPU can still exhaust the box, and "no host warnings" must not be readable
-        // as "the host was checked and is fine" (Principle 7).
-        // Only worth a line when the ceiling is what is limiting the matrix; near it,
-        // knowing a model has a measured cheaper configuration is the difference
-        // between guessing at a flag and reading one off this box's own numbers.
-        if !plan.cheaper.is_empty() {
-            let total: f64 = plan.cheaper.iter().map(|entry| entry.saving()).sum();
-            ui::info(&format!(
-                "{} model(s) have a smaller footprint already measured on this box under other \
-                 flags ({total:.1} GB in total, biggest first). Not a recommendation - a smaller \
-                 footprint is usually a smaller context - but the price is measured, not guessed:",
-                plan.cheaper.len()
-            ));
-            for entry in plan.cheaper.iter().take(5) {
-                ui::info(&format!(
-                    "    {}: {:.2} GB now, {:.2} GB (-{:.2}) with `{}` rather than `{}`, measured {}",
-                    entry.id,
-                    entry.current,
-                    entry.alternative,
-                    entry.saving(),
-                    entry.instead,
-                    entry.rather_than,
-                    entry.measured_at
-                ));
-            }
-            if plan.cheaper.len() > 5 {
-                ui::info(&format!(
-                    "    …and {} more; `--json` lists them all",
-                    plan.cheaper.len() - 5
-                ));
-            }
-        }
-        // Say whether a cap is actually biting. A cap that is set but never reached
-        // is worth one line saying so, because the alternative is an operator
-        // wondering whether it took effect at all.
-        if let Some(caps) = plan.caps {
-            // "reached" is what can honestly be said without building twice: whether
-            // the cap removed anything is a different question from whether sets are
-            // packed up to it.
-            let render = |cap: Option<usize>, largest: usize, what: &str| match cap {
-                Some(limit) if largest >= limit => {
-                    Some(format!("{what} capped at {limit}; sets are packed up to it"))
-                }
-                Some(limit) => Some(format!(
-                    "{what} capped at {limit}, but the largest emitted set holds only {largest}, \
-                     so nothing is being held back"
-                )),
-                None => None,
-            };
-            for line in [
-                render(caps.max_models, caps.largest_models, "models per set"),
-                render(
-                    caps.max_cache_holders,
-                    caps.largest_cache_holders,
-                    "cache-holders per set",
-                ),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                ui::info(&line);
-            }
-        }
-        if plan.unvalidated {
-            ui::info(
-                "co-residency never validated on this box: every footprint here was measured \
-                 alone and then summed, and `llama-matrix validate` is what checks that sum \
-                 against the device",
-            );
-        }
-        if !plan.hand_set.is_empty() {
-            ui::info(&format!(
-                "{} hand-set footprint(s), not measured: {}. A fronted service with a placeholder \
-                 `cmd` never loads, so its number is the operator's declaration",
-                plan.hand_set.len(),
-                plan.hand_set.join(", ")
-            ));
-        }
-        if let Some(reason) = &plan.host_skipped {
-            ui::info(&format!("host RAM not budgeted: {reason}"));
-        }
+        print_build_notes(&planned);
     }
 
     if apply {
-        let result = apply::apply(Path::new(&config_path), &block, &policy.endpoint, !no_verify)?;
+        let result = apply::apply(Path::new(&config_path), &planned, &policy.endpoint, !no_verify)?;
+        let (models, sets) = planned.written_count();
         if json {
             let doc = report::BuildApplied {
                 applied: true,
+                router: planned.router(),
                 backup: result.backup.display().to_string(),
                 verified: result.verified,
                 note: result.note.clone(),
-                packs: plan.n_packs,
-                heavies: plan.n_heavies,
-                sets: plan.sets.len(),
-                unconfirmed: plan.unconfirmed.clone(),
+                llama_swap_version: result.llama_swap_version,
+                removed_legacy: result.removed_legacy.clone(),
+                models,
+                sets,
+                unconfirmed: planned.unconfirmed().to_vec(),
             };
             println!("{}", serde_json::to_string(&doc)?);
         } else {
-            ui::ok(&format!("applied to {config_path} - {}", result.note));
-            ui::info(&format!("backup: {}", result.backup.display()));
-            if !result.verified {
-                ui::warn("could not fully verify the reload - check llama-swap's logs");
+            if let Some(warning) = &result.version_warning {
+                ui::warn(warning);
             }
-            // The loop only closes here: llama-swap will not hold a combination
-            // co-resident until the config declares it, so this is the first moment
-            // `validate` can test the tightest one it just declared.
-            // Only worth a line when the ceiling is what is limiting the matrix; near it,
-        // knowing a model has a measured cheaper configuration is the difference
-        // between guessing at a flag and reading one off this box's own numbers.
-        if !plan.cheaper.is_empty() {
-            let total: f64 = plan.cheaper.iter().map(|entry| entry.saving()).sum();
-            ui::info(&format!(
-                "{} model(s) have a smaller footprint already measured on this box under other \
-                 flags ({total:.1} GB in total, biggest first). Not a recommendation - a smaller \
-                 footprint is usually a smaller context - but the price is measured, not guessed:",
-                plan.cheaper.len()
+            ui::ok(&format!(
+                "applied the {} router to {config_path} ({}): {}",
+                planned.router(),
+                planned.summary(),
+                result.note
             ));
-            for entry in plan.cheaper.iter().take(5) {
+            ui::info(&format!("backup: {}", result.backup.display()));
+            if !result.removed_legacy.is_empty() {
                 ui::info(&format!(
-                    "    {}: {:.2} GB now, {:.2} GB (-{:.2}) with `{}` rather than `{}`, measured {}",
-                    entry.id,
-                    entry.current,
-                    entry.alternative,
-                    entry.saving(),
-                    entry.instead,
-                    entry.rather_than,
-                    entry.measured_at
+                    "removed the legacy top-level {} (llama-swap refuses it beside `routing.router`)",
+                    result
+                        .removed_legacy
+                        .iter()
+                        .map(|key| format!("`{key}:`"))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
                 ));
             }
-            if plan.cheaper.len() > 5 {
-                ui::info(&format!(
-                    "    …and {} more; `--json` lists them all",
-                    plan.cheaper.len() - 5
-                ));
+            if !result.verified {
+                ui::warn("could not fully verify the reload: check llama-swap's log");
             }
-        }
-        // Say whether a cap is actually biting. A cap that is set but never reached
-        // is worth one line saying so, because the alternative is an operator
-        // wondering whether it took effect at all.
-        if let Some(caps) = plan.caps {
-            // "reached" is what can honestly be said without building twice: whether
-            // the cap removed anything is a different question from whether sets are
-            // packed up to it.
-            let render = |cap: Option<usize>, largest: usize, what: &str| match cap {
-                Some(limit) if largest >= limit => {
-                    Some(format!("{what} capped at {limit}; sets are packed up to it"))
-                }
-                Some(limit) => Some(format!(
-                    "{what} capped at {limit}, but the largest emitted set holds only {largest}, \
-                     so nothing is being held back"
-                )),
-                None => None,
-            };
-            for line in [
-                render(caps.max_models, caps.largest_models, "models per set"),
-                render(
-                    caps.max_cache_holders,
-                    caps.largest_cache_holders,
-                    "cache-holders per set",
-                ),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                ui::info(&line);
-            }
-        }
-        if plan.unvalidated {
+            if let Planned::Capacity(_) = planned {
                 ui::info(
-                    "next: `llama-matrix validate` loads the tightest combination this declares \
+                    "the proof is in llama-swap's log: an eviction prints a \
+                     `capacity: model=... evict=... pools=...` line",
+                );
+            }
+            if planned.unvalidated() {
+                ui::info(
+                    "next: `llama-matrix validate` loads the tightest combination that fits \
                      and checks that the footprints really sum on this box",
                 );
             }
@@ -1066,24 +983,113 @@ fn cmd_build(
         return Ok(());
     }
 
+    let preview = planned.preview();
     if let Some(out_path) = out {
-        std::fs::write(&out_path, &block)?;
+        std::fs::write(&out_path, &preview)?;
+        let (models, sets) = planned.written_count();
         if json {
-            let doc = report::BuildWrote { wrote: out_path.clone(), sets: plan.sets.len() };
+            let doc = report::BuildWrote { wrote: out_path.clone(), router: planned.router(), models, sets };
             println!("{}", serde_json::to_string(&doc)?);
         } else {
-            ui::ok(&format!("wrote {out_path} ({} sets)", plan.sets.len()));
+            ui::ok(&format!("wrote {out_path} ({})", planned.summary()));
         }
         return Ok(());
     }
 
     if json {
-        let doc = report::BuildPreview::of(&plan);
-        println!("{}", serde_json::to_string(&doc)?);
+        match &planned {
+            Planned::Capacity(plan) => {
+                println!("{}", serde_json::to_string(&report::CapacityPreview::of(plan))?)
+            }
+            Planned::Matrix(plan) => {
+                println!("{}", serde_json::to_string(&report::BuildPreview::of(plan))?)
+            }
+        }
     } else {
-        print!("{block}");
+        print!("{preview}");
     }
     Ok(())
+}
+
+/// The human notes `build` prints before its output: warnings, measured cheaper
+/// configurations, caps, and what was not checked.
+fn print_build_notes(planned: &Planned) {
+    for warning in planned.warnings() {
+        ui::warn(warning);
+    }
+    // Near the ceiling, knowing a model has a measured cheaper configuration is the
+    // difference between guessing at a flag and reading one off this box's numbers.
+    let cheaper = planned.cheaper();
+    if !cheaper.is_empty() {
+        let total: f64 = cheaper.iter().map(|entry| entry.saving()).sum();
+        ui::info(&format!(
+            "{} model(s) have a smaller footprint already measured on this box under other \
+             flags ({total:.1} GB in total, biggest first). Not a recommendation (a smaller \
+             footprint is usually a smaller context), but the price is measured, not guessed:",
+            cheaper.len()
+        ));
+        for entry in cheaper.iter().take(5) {
+            ui::info(&format!(
+                "    {}: {:.2} GB as configured, {:.2} GB (-{:.2}) with `{}` rather than `{}`, measured {}",
+                entry.id,
+                entry.current,
+                entry.alternative,
+                entry.saving(),
+                entry.instead,
+                entry.rather_than,
+                entry.measured_at
+            ));
+        }
+        if cheaper.len() > 5 {
+            ui::info(&format!("    …and {} more; `--json` lists them all", cheaper.len() - 5));
+        }
+    }
+    // Say whether a cap is biting. A cap that is set but never reached is worth one
+    // line, or the operator wonders whether it took effect at all.
+    if let Planned::Matrix(plan) = planned {
+        if let Some(caps) = plan.caps {
+            let render = |cap: Option<usize>, largest: usize, what: &str| match cap {
+                Some(limit) if largest >= limit => {
+                    Some(format!("{what} capped at {limit}; sets are packed up to it"))
+                }
+                Some(limit) => Some(format!(
+                    "{what} capped at {limit}, but the largest emitted set holds only {largest}, \
+                     so nothing is being held back"
+                )),
+                None => None,
+            };
+            for line in [
+                render(caps.max_models, caps.largest_models, "models per set"),
+                render(caps.max_cache_holders, caps.largest_cache_holders, "cache-holders per set"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                ui::info(&line);
+            }
+        }
+    }
+    if planned.unvalidated() {
+        ui::info(
+            "co-residency never validated on this box: every footprint here was measured \
+             alone and then summed, and `llama-matrix validate` is what checks that sum \
+             against the device",
+        );
+    }
+    let hand_set = planned.hand_set();
+    if !hand_set.is_empty() {
+        ui::info(&format!(
+            "{} hand-set footprint(s), not measured: {}. A fronted service with a placeholder \
+             `cmd` never loads, so its number is the operator's declaration",
+            hand_set.len(),
+            hand_set.join(", ")
+        ));
+    }
+    // Say plainly when the second budget was not checked: "no host warnings" must
+    // not read as "the host was checked and is fine" (Principle 7).
+    if let Some(reason) = planned.host_skipped() {
+        ui::info(&format!("host RAM not budgeted: {reason}"));
+    }
 }
 
 /// The `--llm` guide: the auto-generated command reference (from the one clap
@@ -1164,6 +1170,7 @@ mod doc_tests {
             status: "ok".into(),
             d_total: 49.05,
             load_total: Some(30.05),
+            pool_source: Some("gauge".into()),
             d_vram: Some(48.77),
             d_gtt: Some(0.27),
             abs_total: 49.21,

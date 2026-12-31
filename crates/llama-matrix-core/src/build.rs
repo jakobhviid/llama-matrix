@@ -98,7 +98,7 @@ impl Unit {
             format!("({})", self.ids.join(" | "))
         }
     }
-    /// Fan-out contribution to the 1000-combination cap (its `|`-group size).
+    /// How many combinations this unit contributes to a set (its `|`-group size).
     fn fanout(&self) -> usize {
         self.ids.len().max(1)
     }
@@ -120,7 +120,9 @@ pub struct EmittedSet {
     /// suggestion solves `(ceiling - (host_footprint - host_cache_gb)) / holders`.
     pub host_cache_gb: f64,
     pub host_cache_holders: usize,
-    /// Product of the expression's `|`-group sizes - must be ≤ 1000.
+    /// How many concrete combinations the set expands to: the product of its
+    /// `|`-group sizes. Informational; llama-swap solves expressions symbolically
+    /// and sets no limit on it.
     pub fanout: usize,
 }
 
@@ -331,16 +333,42 @@ pub struct HostBudget {
     pub total: f64,
 }
 
-/// Load the llama-swap config + measurement store and compute the plan. Shared by
-/// the `build` and `drift` verbs (so a second frontend never reimplements it).
-/// `budget_override` is the `--budget` flag, if any; budget resolution never
-/// guesses: override, else the configured budget, else the detected pool.
-pub fn resolve_plan(
+/// What the config and the measurement store say about each model, resolved once for
+/// every router's output: the footprints to plan with, the budget, and the evidence
+/// notes a plan reports alongside them.
+pub struct Resolved {
+    pub footprints: Vec<ModelFootprint>,
+    pub budget: f64,
+    pub baseline: f64,
+    /// The host budget, or why the host side cannot be planned.
+    pub host: std::result::Result<HostBudget, String>,
+    /// Models with no usable measurement.
+    pub unmeasured: Vec<String>,
+    /// Footprints recorded without a confirmed allocation, kept per `on_unconfirmed`.
+    pub unconfirmed: Vec<String>,
+    /// Unconfirmed footprints `on_unconfirmed = "exclude"` left out.
+    pub dropped_unconfirmed: Vec<String>,
+    /// Warnings about footprints that look under-measured for their weights.
+    pub suspect: Vec<String>,
+    /// Footprints measured while something else was resident.
+    pub contended: Vec<String>,
+    pub cheaper: Vec<Cheaper>,
+    pub hand_set: Vec<String>,
+    /// Store-level warnings (a newer writer, an additivity check over the margin).
+    pub store_warnings: Vec<String>,
+    /// Has `validate` never run on this box?
+    pub unvalidated: bool,
+}
+
+/// Load the llama-swap config + measurement store and resolve every model's
+/// footprint. `budget_override` is the `--budget` flag, if any; budget resolution
+/// never guesses: override, else the configured budget, else the detected pool.
+pub fn resolve_footprints(
     config_path: &str,
     policy: &Policy,
     budget_override: Option<f64>,
     store: &Store,
-) -> Result<MatrixPlan> {
+) -> Result<Resolved> {
     let parsed = config::parse_file(config_path, policy)?;
     let box_meta = store.read_box()?;
     let budget = budget_override
@@ -411,7 +439,8 @@ pub fn resolve_plan(
                 OnUnconfirmed::Warn => {}
             }
         }
-        if let (true, Some(ratio), Some(weights)) = (
+        if let (true, true, Some(ratio), Some(weights)) = (
+            crate::model::weight_floor_applies(&record.cmd),
             measurement.below_weight_floor(),
             measurement.weight_ratio(),
             measurement.weights_gb,
@@ -515,46 +544,28 @@ pub fn resolve_plan(
         ),
     };
 
-    let mut plan = build(&BuildInput {
-        models: &footprints,
-        policy,
-        baseline: box_meta.baseline,
-        budget,
-        host: host_budget.as_ref().ok().copied(),
-    })?;
-    if let Err(reason) = host_budget {
-        plan.host_skipped = Some(reason);
-    }
+    let mut store_warnings = Vec::new();
     // Before anything derived from the store: if a newer build wrote it, this one has
     // been silently dropping fields it does not recognise, and every number below is
     // a partial reading of it.
     if let Some(newer) = store.written_by_newer()? {
-        plan.warnings.push(format!(
+        store_warnings.push(format!(
             "this measurement store was written by llama-matrix {newer}, newer than the {} \
              running here. Fields that version records and this one does not know are being \
-             ignored, silently, so this matrix is built from a partial reading of the store. \
+             ignored, silently, so this plan is built from a partial reading of the store. \
              Upgrade before trusting it",
             crate::cache::WRITER_VERSION
         ));
     }
-    plan.excluded.extend(unmeasured);
-    plan.warnings.extend(suspect);
-    plan.hand_set = hand_set_ids;
-    // Biggest saving first: a list an operator reads top-down should start with the
-    // one that would change their matrix most.
-    cheaper.sort_by(|left, right| {
-        right.saving().partial_cmp(&left.saving()).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    plan.cheaper = cheaper;
     // What `validate` last found, if it has run. The plan is a sum of solo
     // footprints; this is the only recorded evidence about whether that sum holds on
-    // this box, so a build that ignores it is ignoring the one measurement aimed at
-    // its own central assumption.
+    // this box.
+    let mut unvalidated = false;
     match &box_meta.additivity_check {
-        Some(check) if check.error > policy.margin => plan.warnings.push(format!(
+        Some(check) if check.error > policy.margin => store_warnings.push(format!(
             "`validate` measured `{}` at {:.2} GB against a predicted {:.2} GB, so footprints are \
              {:+.2} GB from additive on this box and the {:.1} GB margin does not absorb it: a \
-             declared combination may not fit. Raise `margin` to at least {:.1} and rebuild",
+             planned combination may not fit. Raise `margin` to at least {:.1} and rebuild",
             check.combo.join(" + "),
             check.measured,
             check.predicted,
@@ -565,9 +576,75 @@ pub fn resolve_plan(
         Some(_) => {}
         // Not a warning: a box that has never run `validate` is the normal starting
         // state, and the plan is not wrong, only unchecked against the device.
-        None => plan.unvalidated = true,
+        None => unvalidated = true,
     }
+    // Biggest saving first: a list an operator reads top-down should start with the
+    // one that would change their plan most.
+    cheaper.sort_by(|left, right| {
+        right.saving().partial_cmp(&left.saving()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(Resolved {
+        footprints,
+        budget,
+        baseline: box_meta.baseline,
+        host: host_budget,
+        unmeasured,
+        unconfirmed,
+        dropped_unconfirmed,
+        suspect,
+        contended,
+        cheaper,
+        hand_set: hand_set_ids,
+        store_warnings,
+        unvalidated,
+    })
+}
 
+/// Load the config and store and compute the matrix plan. Shared by the `build`,
+/// `drift` and `validate` verbs (so a second frontend never reimplements it).
+pub fn resolve_plan(
+    config_path: &str,
+    policy: &Policy,
+    budget_override: Option<f64>,
+    store: &Store,
+) -> Result<MatrixPlan> {
+    let resolved = resolve_footprints(config_path, policy, budget_override, store)?;
+    plan_matrix(resolved, policy)
+}
+
+/// The matrix plan for already-resolved footprints.
+pub fn plan_matrix(resolved: Resolved, policy: &Policy) -> Result<MatrixPlan> {
+    let Resolved {
+        footprints,
+        budget,
+        baseline,
+        host: host_budget,
+        unmeasured,
+        unconfirmed,
+        dropped_unconfirmed,
+        suspect,
+        contended,
+        cheaper,
+        hand_set,
+        store_warnings,
+        unvalidated,
+    } = resolved;
+    let mut plan = build(&BuildInput {
+        models: &footprints,
+        policy,
+        baseline,
+        budget,
+        host: host_budget.as_ref().ok().copied(),
+    })?;
+    if let Err(reason) = host_budget {
+        plan.host_skipped = Some(reason);
+    }
+    plan.warnings.extend(store_warnings);
+    plan.excluded.extend(unmeasured);
+    plan.warnings.extend(suspect);
+    plan.hand_set = hand_set;
+    plan.cheaper = cheaper;
+    plan.unvalidated = unvalidated;
     if !contended.is_empty() {
         plan.warnings.push(format!(
             "{} footprint(s) were measured while something else was resident, so they are \
@@ -674,6 +751,47 @@ pub fn set_member_ids(sets: &[EmittedSet], set: &EmittedSet) -> Vec<String> {
 /// the first alternative of a `(a | b)` group.
 fn terms(expr: &str) -> Vec<&str> {
     expr.split('&').filter_map(|term| expr_tokens(term).next()).collect()
+}
+
+/// A set's `&` terms with its `+helper` references expanded, each term the set of
+/// ids it may be: one id, or the members of a `(a | b)` alternation.
+fn set_terms(sets: &[EmittedSet], set: &EmittedSet) -> Vec<BTreeSet<String>> {
+    let mut out = Vec::new();
+    for term in set.expr.split('&') {
+        let term = term.trim();
+        if let Some(helper) = term.strip_prefix('+') {
+            if let Some(referenced) = sets.iter().find(|other| other.name == helper) {
+                out.extend(set_terms(sets, referenced));
+            }
+            continue;
+        }
+        let ids: BTreeSet<String> = expr_tokens(term).map(str::to_string).collect();
+        if !ids.is_empty() {
+            out.push(ids);
+        }
+    }
+    out
+}
+
+/// Does a set of `big` terms allow every combination a set of `small` terms does?
+/// True when each small term maps to a distinct big term offering at least its ids.
+fn covers(big: &[BTreeSet<String>], small: &[BTreeSet<String>]) -> bool {
+    fn assign(index: usize, small: &[BTreeSet<String>], big: &[BTreeSet<String>], used: &mut [bool]) -> bool {
+        if index == small.len() {
+            return true;
+        }
+        for (slot, term) in big.iter().enumerate() {
+            if !used[slot] && small[index].is_subset(term) {
+                used[slot] = true;
+                if assign(index + 1, small, big, used) {
+                    return true;
+                }
+                used[slot] = false;
+            }
+        }
+        false
+    }
+    small.len() <= big.len() && assign(0, small, big, &mut vec![false; big.len()])
 }
 
 fn push_unique(ids: &mut Vec<String>, id: &str) {
@@ -1097,6 +1215,19 @@ fn riding_fanout(riding: &[&ImageOption]) -> usize {
     riding.iter().map(|option| option.unit.fanout()).product()
 }
 
+/// Does `model` ride along as aux? Type-derived unless `[roles] aux` is non-empty,
+/// in which case the list is authoritative (ARCHITECTURE §4.2).
+pub(crate) fn is_aux(model: &ModelFootprint, policy: &Policy) -> bool {
+    if policy.roles.aux.is_empty() {
+        matches!(
+            model.model_type,
+            ModelType::Embed | ModelType::Rerank | ModelType::Stt | ModelType::Tts | ModelType::TtsProxy
+        )
+    } else {
+        policy.roles.aux.contains(&model.id)
+    }
+}
+
 /// Build the plan. Returns an error only if the fit invariant is violated (a bug)
 /// or an overflow can't be resolved under `on_overflow = error`.
 pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
@@ -1133,20 +1264,7 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
     // derived, or they leave it. That is the honest reading of a table documented as
     // an override, and it fails VISIBLY (the emitted set changes) rather than
     // silently, which is what the additive form did.
-    let is_aux = |model: &ModelFootprint| {
-        if policy.roles.aux.is_empty() {
-            matches!(
-                model.model_type,
-                ModelType::Embed
-                    | ModelType::Rerank
-                    | ModelType::Stt
-                    | ModelType::Tts
-                    | ModelType::TtsProxy
-            )
-        } else {
-            policy.roles.aux.contains(&model.id)
-        }
-    };
+    let is_aux = |model: &ModelFootprint| is_aux(model, policy);
     let is_image = |model: &ModelFootprint| {
         if policy.roles.images.is_empty() {
             model.model_type == ModelType::Image
@@ -1318,8 +1436,8 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
     let mut heavy_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // Enumeration overflow → fail over via the SAME `on_overflow` knob as the
-    // 1000-combination cap: `group` (default) keeps the bounded packs and warns
+    // Enumeration overflow → fail over via `on_overflow`: `group` (default) keeps the
+    // bounded packs and warns
     // loudly to group the roster (a safe under-declaration - a smaller matrix never
     // OOMs, Principle #1); `error` refuses. Symmetric with guard 2 below.
     if enumeration_truncated {
@@ -1607,19 +1725,63 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
         }
     }
 
-    // ---- drop sets that declare the same thing twice ----
-    // Now that a pack carries the images that fit beside it, a single-unit pack can
-    // come out identical to that unit's `llmimg_` set. Two names for one combination
-    // is not wrong, but it is a line of config that says nothing and it counts
-    // against the emitted set budget. A set another set references by `+name` is
-    // never dropped, whatever its expression, or the block would dangle.
+    // ---- drop sets another set already covers ----
+    // llama-swap treats any subset of a declared set as valid, so a set whose every
+    // combination another set also allows declares nothing: one line of config that
+    // says nothing, and one more line in every diff. A single-unit pack carrying the
+    // images that fit is the usual case, covering that unit's `llmimg_` set. A set
+    // another set references by `+name` is never dropped, or the block would dangle.
     let referenced: BTreeSet<String> = sets
         .iter()
         .flat_map(|set| expr_tokens(&set.expr).filter_map(|token| token.strip_prefix('+')))
         .map(str::to_string)
         .collect();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    sets.retain(|set| referenced.contains(&set.name) || seen.insert(set.expr.clone()));
+    let expanded: Vec<Vec<BTreeSet<String>>> = sets.iter().map(|set| set_terms(&sets, set)).collect();
+    // Every id a set can name, as a bitmask over the roster: a set can only cover one
+    // whose ids it all names, which rules out almost every pair before the matching.
+    let roster: Vec<&String> = {
+        let mut ids: Vec<&String> = expanded.iter().flatten().flatten().collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    let words = roster.len().div_ceil(64).max(1);
+    let masks: Vec<Vec<u64>> = expanded
+        .iter()
+        .map(|terms| {
+            let mut mask = vec![0_u64; words];
+            for id in terms.iter().flatten() {
+                let bit = roster.binary_search(&id).unwrap_or(0);
+                mask[bit / 64] |= 1 << (bit % 64);
+            }
+            mask
+        })
+        .collect();
+    let names_all = |big: usize, small: usize| {
+        masks[small].iter().zip(&masks[big]).all(|(small, big)| small & !big == 0)
+    };
+    let mut dropped = vec![false; sets.len()];
+    for index in 0..sets.len() {
+        if referenced.contains(&sets[index].name) {
+            continue;
+        }
+        let covered = (0..sets.len()).any(|other| {
+            other != index
+                && !dropped[other]
+                && expanded[other].len() >= expanded[index].len()
+                && names_all(other, index)
+                && covers(&expanded[other], &expanded[index])
+                // Two sets that cover each other declare the same thing: keep the first.
+                && !(other > index && covers(&expanded[index], &expanded[other]))
+        });
+        dropped[index] = covered;
+    }
+    let mut position = 0;
+    sets.retain(|_| {
+        let keep = !dropped[position];
+        position += 1;
+        keep
+    });
 
     // ---- guard 4: the cardinality caps ----
     // Computed from the emitted expressions rather than carried along from the
@@ -1663,33 +1825,6 @@ pub fn build(input: &BuildInput) -> Result<MatrixPlan> {
         largest_models: largest.models,
         largest_cache_holders: largest.caches,
     });
-
-    // ---- guard 2: the 1000-combination cap (Principle #7 - never emit invalid) ----
-    // `error` refuses; `group` OMITS the over-cap set (a safe under-declaration -
-    // dropping a combo never OOMs, it just declares less) and warns. Either way the
-    // emitted block is always valid.
-    let mut over_cap: Vec<String> = Vec::new();
-    for set in &sets {
-        if set.fanout > 1000 {
-            match policy.on_overflow {
-                OnOverflow::Error => bail!(
-                    "set `{}` expands to {} combinations (> the 1000 cap); reduce it via `[groups]`, \
-                     or set `on_overflow = \"group\"` to omit it",
-                    set.name,
-                    set.fanout
-                ),
-                OnOverflow::Group => {
-                    warnings.push(format!(
-                        "set `{}` expands to {} combinations (> the 1000 cap) - omitted (a safe \
-                         under-declaration); split it via `[groups]` to cover those combinations",
-                        set.name, set.fanout
-                    ));
-                    over_cap.push(set.name.clone());
-                }
-            }
-        }
-    }
-    sets.retain(|set| !over_cap.contains(&set.name));
 
     // ---- guard 3: the host-RAM budget ----
     // A second, independent budget. The GPU fit is untouched by what happens here:
@@ -2368,16 +2503,17 @@ mod tests {
             host: None,
         })
         .unwrap();
-        let pool = exclusive.sets.iter().find(|set| set.name == "images").expect("an image pool");
-        assert!((pool.footprint - (0.16 + 21.0)).abs() < 0.01, "{}", pool.footprint);
-        // Emitted as an alternation, through the helper the pack references.
+        // Emitted as an alternation, sized by the largest member. With nothing else
+        // on the roster, the `images` set would declare exactly what the helper
+        // does, so the helper is the only set that carries it.
         let helper = exclusive
             .sets
             .iter()
             .find(|set| set.name == "g_images")
             .expect("a helper for the grouped pool");
         assert!(helper.expr.contains('|'), "{}", helper.expr);
-        assert!(pool.expr.contains("+g_images"), "{}", pool.expr);
+        assert!((helper.footprint - (0.16 + 21.0)).abs() < 0.01, "{}", helper.footprint);
+        assert!(!exclusive.sets.iter().any(|set| set.name == "images"), "covered by g_images");
     }
 
     /// The cap goes into the knapsack, not into a filter over the finished block:
@@ -2863,11 +2999,11 @@ mod tests {
         );
     }
 
+    /// llama-swap solves set expressions symbolically and sets no limit on how many
+    /// combinations one expands to, so a set is never dropped for its fan-out. Two
+    /// groups of 32 variants pair in one pack of 32 x 32 = 1024 combinations.
     #[test]
-    fn overflow_group_omits_the_over_cap_set_and_error_refuses() {
-        use crate::policy::OnOverflow;
-        // Two family groups of 32 tiny variants each → a pack pairing them has a
-        // fan-out of 32×32 = 1024 (> the 1000 cap).
+    fn a_set_is_kept_whatever_its_fan_out() {
         let mut models = Vec::new();
         for group in ["gA", "gB"] {
             for index in 0..32 {
@@ -2879,45 +3015,19 @@ mod tests {
                 ));
             }
         }
-        let mut group_policy = Policy {
-            ..Policy::default()
-        };
-        group_policy
-            .groups
-            .insert("gA".to_string(), (0..32).map(|index| format!("gA-{index}")).collect());
-        group_policy
-            .groups
-            .insert("gB".to_string(), (0..32).map(|index| format!("gB-{index}")).collect());
-
-        // group (default): the 1024-combo pack is omitted, and every surviving set
-        // is within the cap - the emitted block is always valid.
+        let mut policy = Policy::default();
+        policy.groups.insert("gA".to_string(), (0..32).map(|index| format!("gA-{index}")).collect());
+        policy.groups.insert("gB".to_string(), (0..32).map(|index| format!("gB-{index}")).collect());
         let plan = build(&BuildInput {
             host: None,
             models: &models,
-            policy: &group_policy,
+            policy: &policy,
             baseline: 0.16,
             budget: 100.0,
         })
         .unwrap();
-        assert!(plan.sets.iter().all(|set| set.fanout <= 1000), "an over-cap set survived");
-        assert!(
-            plan.warnings.iter().any(|warning| warning.contains("omitted")),
-            "expected an overflow-omission warning"
-        );
-
-        // error: refuse outright rather than emit
-        let error_policy = Policy {
-            on_overflow: OnOverflow::Error,
-            ..group_policy.clone()
-        };
-        assert!(build(&BuildInput {
-            host: None,
-            models: &models,
-            policy: &error_policy,
-            baseline: 0.16,
-            budget: 100.0,
-        })
-        .is_err());
+        assert!(plan.sets.iter().any(|set| set.fanout == 1024), "{:?}", plan.sets);
+        assert!(plan.warnings.iter().all(|warning| !warning.contains("1000")));
     }
 
     #[test]

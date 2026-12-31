@@ -49,6 +49,12 @@ pub const SETTINGS: &[Setting] = &[
         default: "http://localhost:8080",
     },
     Setting {
+        key: "router",
+        kind: Kind::Enum(&["capacity", "matrix"]),
+        desc: "llama-swap router to write: capacity (pools) or matrix (deprecated: declared sets)",
+        default: "capacity",
+    },
+    Setting {
         key: "budget",
         kind: Kind::Float,
         desc: "GB to plan against (unset = auto-detect the pool)",
@@ -99,7 +105,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "on_overflow",
         kind: Kind::Enum(&["group", "error"]),
-        desc: "1000-combination cap handling",
+        desc: "matrix router: what to do when the roster has too many packs to enumerate",
         default: "group",
     },
     Setting {

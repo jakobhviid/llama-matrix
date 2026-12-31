@@ -3,58 +3,43 @@
 # llama-matrix
 
 Measure how much memory each of your [llama-swap](https://github.com/mostlygeek/llama-swap)
-models really uses, then generate a co-residency `matrix:` block that lets as many
-models run concurrently as physically fit - **without ever exceeding VRAM**.
+models really uses on your box, and hand llama-swap those numbers so it keeps as many
+models resident at once as fit, **without ever exceeding VRAM**.
 
-llama-swap can keep several models resident at once, but its solver has **no
-memory awareness**: it only trusts the combinations you declare in a `matrix:`
-block, and evicts to satisfy each request without checking free memory. Declare a
-combination that doesn't fit and you OOM; declare too few and you waste headroom.
-llama-matrix closes that gap - it **measures** each model's real footprint on your
-box, then **builds** the largest set of combinations that provably fit under a
-budget you control, and splices the result into your `config.yaml`.
-
-> **Not an importance matrix.** The `matrix:` in the name is
-> [llama-swap](https://github.com/mostlygeek/llama-swap)'s co-residency block (upstream
-> calls it Groups V2 / Swap Matrix), which declares *which models may be resident at the
-> same time*. It is unrelated to llama.cpp's `imatrix` / importance matrix, which is a
-> calibration input for quantisation. This tool is a companion to llama-swap and does
-> nothing to your weights.
+llama-swap decides which models to load and which to evict. What it cannot do is
+measure what a model costs on your hardware: the weights on disk are only part of a
+footprint, and the rest (KV cache, compute buffers, a backend's own pools) depends on
+the flags, the backend and the GPU. Guess low and a load runs out of memory; guess high
+and models are evicted that could have stayed. llama-matrix closes that gap. It
+**measures** each model alone on the real box, from the GPU sensor, and **builds** the
+routing llama-swap reads: pool sizes for the GPU (and optionally host RAM), and each
+model's usage of them, rounded so the plan can only err on the safe side.
 
 Two phases:
 
-- **`measure`** - load each model alone, read real GPU memory occupancy after it
-  stabilizes, and cache the footprint (keyed by the memory-affecting launch flags,
-  so a non-memory config edit never forces a re-measure). Host RAM is read the same
-  way, because a combination that fits the GPU can still exhaust the box.
-- **`build`** - a pure knapsack over your models that emits only combinations whose
-  measured footprints sum under the ceiling, then (with `--apply`) splices the
-  `matrix:` block into your `config.yaml`.
+- **`measure`** loads each model alone, waits for its allocation to settle, reads GPU
+  occupancy (and host RAM the same way), and caches the footprint keyed by the
+  memory-affecting launch flags, so a non-memory config edit never forces a re-measure.
+- **`build`** turns the footprints into llama-swap routing and, with `--apply`, writes
+  it into your `config.yaml` by YAML structure, leaving every other byte as it was.
 
-**v1.0 is released.** Install below, then run `llama-matrix setup`.
+> **Not an importance matrix.** The name comes from llama-swap's *matrix* router (sets
+> of models declared as co-resident), which this tool also writes. It is unrelated to
+> llama.cpp's `imatrix`, a calibration input for quantisation. llama-matrix is a
+> companion to llama-swap, a separate project, and does nothing to your weights.
 
 ## Requirements
 
-- **A running llama-swap with the matrix engine** - upstream calls it Groups V2 /
-  Swap Matrix (merged in llama-swap PR #646). Quick check: load a config with a
-  `matrix:` block; it should hot-reload with no "must use either groups or matrix"
-  error.
-- **A GPU sensor for `measure`** - AMD (`amdgpu` sysfs), NVIDIA (`nvidia-smi`), or
-  Apple Silicon (Metal unified memory, read via `ioreg`). `build` needs none: it
-  works from an existing measurement store and a `--budget`.
+- **llama-swap v267 or later** for the capacity router, the default. The deprecated
+  matrix router needs v244 or later. `build --apply` reads the running version from
+  `/api/version` and refuses to write a router that version cannot load.
+- **A GPU sensor for `measure`**: AMD (`amdgpu` sysfs), NVIDIA (`nvidia-smi`), or Apple
+  Silicon (Metal unified memory, via `ioreg`). `build` needs none: it works from an
+  existing measurement store and a `--budget`.
 - **No** root, no compiler, and no particular process manager or container runtime.
-
-## Works with any llama-swap setup
-
-llama-matrix is **general-purpose and deployment-agnostic** - for anyone running a
-llama-swap server with more models than fit in memory at once. It talks HTTP to your
-llama-swap at a configurable endpoint (default `http://localhost:8080`), reads your
-`config.yaml` wherever it lives, and auto-detects your GPU budget (AMD `amdgpu`,
-NVIDIA, or Apple Silicon unified memory; APU, discrete card, or Mac). It does
-**not** manage your service -
-it writes the config block and lets llama-swap hot-reload - and it assumes nothing
-about your process manager, container runtime, model roster, or backend mix. Nothing
-about any particular machine is baked in.
+  llama-matrix talks HTTP to llama-swap (default `http://localhost:8080`), reads your
+  `config.yaml` wherever it lives, and lets llama-swap hot-reload. Nothing about any
+  one machine is baked in.
 
 ## Install
 
@@ -70,170 +55,192 @@ curl -fsSL https://raw.githubusercontent.com/jakobhviid/llama-matrix/main/instal
 cargo build --release   # binary at target/release/llama-matrix
 ```
 
-## Quickstart
+## Quick start
 
 ```sh
-llama-matrix setup            # find your config.yaml + endpoint, detect the GPU budget
-llama-matrix measure          # load each model, record its real footprint
-llama-matrix build            # preview the generated matrix block (stdout)
-llama-matrix build --out m.yaml   # …or write it to a file
-llama-matrix build --apply    # …or splice it into config.yaml, wait for reload, verify
-llama-matrix validate         # load the tightest declared combo; does it really fit?
+llama-matrix setup           # find config.yaml + endpoint, detect the GPU budget, write llama-matrix.toml
+llama-matrix measure         # load each model alone, record its real footprint (minutes, the first time)
+llama-matrix build           # preview the routing it would write (stdout; writes nothing)
+llama-matrix build --apply   # write it into config.yaml: version check, backup, liveness check
+llama-matrix drift           # later: is the live config still what a fresh build would write?
+llama-matrix validate        # load the tightest combination that fits; does the sum hold?
 ```
 
-> `measure` talks to your **running** llama-swap and loads each model in turn - it
-> evicts your warm models, and a first full sweep can take minutes. `build --apply`
-> itself only writes the config and does a **liveness check** (it never loads models
-> or touches the GPU); add `--no-verify` for a pure backup-and-splice with no network
-> round-trip.
+`measure` and `validate` talk to your **running** llama-swap and load models, so they
+evict whatever is warm. Run them on a quiet box. `build` and `drift` are pure and safe
+anytime. `build --apply` only writes the config and pings `/v1/models` before and after;
+it loads nothing.
 
-Reserve part of the GPU for other apps, permanently or per-run:
+To keep part of the GPU for other apps, plan against less of it:
 
 ```sh
 llama-matrix configure set budget 50    # 96 GB card? plan against 50, keep the rest
 llama-matrix build --budget 96          # or just for this run
 ```
 
-## What it produces
+## What gets written
 
-A `matrix:` block that llama-swap consumes - the maximal set of model combinations
-that fit under your budget. On a roster where a couple of coders + a general model +
-small aux services fit together, but a 122B model can't:
+`build --apply` writes two things into `config.yaml`, each under a marker comment, and
+nothing else. From a real 18-model roster on a 111.5 GB unified pool:
 
 ```yaml
-matrix:
-  evict_costs:                               # what to keep when something has to go
-    gemma: 10                                #   chat models outrank the image pool…
-    z-image-turbo: 1                         #   …which reloads in seconds
-  sets:
-    aux:    "embed & rerank & whisper"       # small services; ride along with every set
-    pack1:  "gemma & glm-flash & +aux"       # three models co-resident, under budget
-    pack2:  "coder-30b & gemma & +aux"
-    heavy_qwen122: "qwen122 & +aux"          # too big to share - runs alone (+ aux)
+routing:
+  # -- router generated by llama-matrix; do not edit (llama-matrix.toml is the policy) --
+  router:
+    # budget 111.5 GB | baseline 0.16 | margin 4.0 | ceiling 107.5 | aux reserved 1.9 GB (whisper-large-v3-turbo, tts-1)
+    use: capacity
+    settings:
+      capacity:
+        pools:
+          gpu: 107970   # MiB of GPU memory, after margin, baseline and aux
+          ram: 22650   # MiB of host RAM, after margin, baseline and aux
+          models: 6   # models resident at once, aux not counted
+          group_images: 1   # one of this [groups] entry at a time
+
+models:
+  "qwen3.8-27b-q4kxl":
+    cmd: ...                 # your stanza, untouched
+    ttl: 0
+    # -- generated by llama-matrix; do not edit (llama-matrix.toml is the policy) --
+    capacities: {gpu: 71394, ram: 4332, models: 1, group_images: 0}
+    evict_cost: 31
 ```
 
-**Terms:** an **aux** model is a small always-useful service reserved in every
-combination; a **pack** is a maximal group of models that co-reside safely; a
-**heavy** is a model too large to share with any other. **budget** is the GB
-llama-matrix may plan against and **margin** is safety slack (`ceiling = budget −
-margin`). (Interchangeable quant/`-nothink` variants of one model collapse into a
-`+g_<name>` "pick one" helper.) The payoff: instead of one model at a time,
-llama-swap keeps each declared combination resident and evicts only when an
-incompatible model is requested - never OOMing.
+- **`routing.router`** names the router and sizes its pools. `gpu` is the budget less
+  the margin, the idle baseline and the always-resident aux services. `ram` appears when
+  host RAM is planned (`on_host_overflow = "exclude"`). `models`, `caches` and
+  `group_<name>` appear when their policy knob or `[groups]` entry exists.
+- **Each model stanza** gets `capacities` (what it uses of each pool: its measured GPU
+  footprint, its host RAM plus prompt cache, a slot) and `evict_cost` (how much
+  llama-swap must pay to evict it), one line each, as the stanza's last keys. A rebuild
+  that changes one value changes one line.
 
-**Eviction costs** decide *which* model goes when something has to. The defaults rank
-by role (an image model is the cheapest thing to drop; a chat model outranks the whole
-image pool), and you can retune a tier or pin a single model in `[evict_costs]`
-(`SPEC.md` §1.3).
+Every usage is rounded **up** to whole MiB and every pool **down**, so rounding only
+makes the plan more conservative. A model with no usable measurement, or one larger than
+a pool, is charged every pool in full: llama-swap still serves it, but only by itself.
+Other `routing:` children (a `scheduler:`, say), comments, quoting, key order,
+`macros`, `profiles`, `peers` and selectors are left exactly as they were.
+
+Bare `build` prints the same router block plus a `models:` list of just the generated
+keys, each with its basis (`measured`, `hand-set`, `aux`, `alone`); `--out FILE` writes
+that preview to a file.
+
+## Choosing a router
+
+The policy key `router` in `llama-matrix.toml` picks what `build` writes.
+
+- **`router = "capacity"`** (the default) writes llama-swap's capacity router: pools and
+  per-model usage. llama-swap loads any combination that fits every pool, keeps busy
+  models (it never evicts one that is serving), and among the plans that fit picks the
+  one with the lowest summed `evict_cost`.
+- **`router = "matrix"`** writes llama-swap's matrix router: the maximal sets of models
+  that fit together, declared in its set DSL, under the same `routing.router`. It is
+  **deprecated** in llama-matrix, still fully supported, and every matrix build says so.
+
+Switching is one key and one apply, in either direction. That is also the rollback:
+
+```sh
+llama-matrix configure set router matrix   # back to declared sets
+llama-matrix build --apply                 # writes the matrix router, removes the capacity keys
+```
+
+`configure unset router` returns to capacity. SPEC.md describes both outputs in full.
+
+## Keeping a house model resident
+
+Eviction costs rank models by type by default (an image server is cheap to drop, a
+conversational model is not). To make one model expensive to evict, so it goes only
+when nothing cheaper frees enough room, pin it in `llama-matrix.toml`:
+
+```toml
+[evict_costs.models]
+"qwen3.8-27b-q4kxl" = 100
+```
+
+Then `llama-matrix build --apply`. Costs only choose among combinations that already
+fit, so no value can make a plan unsafe. The per-type tiers live in `[evict_costs]`;
+SPEC.md lists them and how they resolve.
+
+## Groups, if you want them
+
+By default anything that fits may be resident together. `[groups]` is an optional tool
+for saying "one of these at a time", never something the tool imposes:
+
+```toml
+[groups]
+images = ["flux-kontext-edit", "z-image-turbo-q6k", "flux3-klein-q8"]
+```
+
+Under capacity a group becomes a pool of 1 that each member uses; under matrix it is an
+alternation helper. Leave `[groups]` out and nothing is grouped.
+
+## Confirming it is live
+
+`build --apply` checks that llama-swap is still serving after the write, which is not
+proof the new routing loaded: llama-swap keeps its old config if it rejects a new one.
+The proof is in llama-swap's log. Check the reload was accepted, then, under the capacity
+router, look for the line it prints whenever it evicts:
+
+```
+capacity: model=... evict=... pools=... search_nodes=... search_limited=...
+```
+
+No such line yet only means nothing has needed evicting. Request models until something
+must go, and it appears.
 
 ## Commands
 
 | command | what it does |
 |---|---|
-| `setup` | discover your config + endpoint, detect the budget, write `llama-matrix.toml` |
-| `measure` | load each model, record its real footprint (GPU-touching, stateful) |
-| `build` | generate the matrix block; `--out FILE` to write it, `--apply` to splice it |
-| `drift` | show whether the live matrix block matches a fresh build (read-only) |
-| `validate` | load the tightest declared combination and check it really fits (`--set <name>` for a specific one; GPU-touching) |
-| `configure` | get/set the scalar settings (budget, margin, caps, …) |
-| `prune` | drop measurements whose weight files are gone (`--yes` to delete) |
+| `setup` | find your config + endpoint, detect the budget, write `llama-matrix.toml` |
+| `measure` | load each model alone and record its real footprint (GPU-touching, cached) |
+| `build` | plan the routing; prints it, `--out FILE` writes it, `--apply` writes it into `config.yaml` |
+| `drift` | list, entry by entry, where the live config differs from a fresh build (read-only) |
+| `validate` | load the tightest combination that fits and compare what it occupies with the prediction (GPU-touching) |
+| `configure` | get, set, unset and list the scalar settings (`router`, `budget`, `margin`, caps, …) |
+| `prune` | drop measurements whose weight files are gone (a bare `prune` previews; `--yes` deletes) |
 
-Every command takes `--json`, and `llama-matrix --llm` prints the full guide (every
-command plus the design) - readable by a human *or* an LLM/agent. See
-**`WORKFLOWS.md`** for the operating loops.
+`completions <shell>` prints a shell completion script.
 
-## How it works
+## For scripts and agents
 
-`measure` loads each model alone and reads live GPU occupancy once the allocation
-settles, caching the delta in a per-model store keyed so that flipping a non-memory
-flag never re-measures. Two words there are load-bearing.
-
-*Settles*: llama-swap reports a model ready when its server answers, which for an
-image backend is *before* it has allocated anything (the generation **is** the
-allocation), so `measure` waits for the load-trigger to finish, then for occupancy to
-go quiet, and records whether it got that confirmation. *Alone*: a footprint is a
-**solo** footprint, so the sweep waits for occupancy to settle after each unload
-rather than trusting the proxy's bookkeeping, reads each model's baseline immediately
-before that model loads, and refuses or flags a reading something else was in.
-
-`build` collapses each model's interchangeable quant/`-nothink` variants into one
-unit, then finds every *maximal* combination that fits under
-`ceiling = budget − margin` - because llama-swap treats any subset of a declared set
-as valid, declaring the maximal groups licenses all the smaller ones too. Each
-combination is totalled against **host RAM** as well, since llama.cpp holds a
-host-side prompt cache of 8192 MiB per server by default and four co-resident LLMs
-can exhaust a 32 GB box while sitting comfortably inside VRAM. By default it declares
-everything that fits (maximum flexibility); `[groups]` collapses models you want
-mutually exclusive, and `max_models_per_set` / `max_cache_holders_per_set` cap how
-many may be resident at once. `build --apply` backs up your config, splices on a generated marker, waits
-for the hot-reload, verifies, and rolls back on any anomaly.
-
-Because the store keeps one footprint per distinct set of memory flags, `build` can
-also tell you what a model costs configured differently *on this box*: re-measure a
-model after a `-c` change and both numbers stay, so a pack that will not fit comes
-with a list of measured alternatives and what each would save. Reported, never acted
-on - a smaller footprint is usually a smaller context, and that trade is yours.
-
-Every footprint is measured **alone** and then summed, so `validate` is the step that
-tests whether that sum holds on your box: it loads one declared combination for real
-and compares the occupancy against the prediction. A positive error is the one that
-matters (the models together hold more than predicted, so every declared combination
-sits closer to the ceiling than the plan says), and it is reported against the margin
-that is supposed to absorb it.
-
-This targets llama-swap's `matrix:` engine, which replaces the legacy `groups:` one
-(the two are mutually exclusive). `groups:` has no memory model - it can't know which
-models physically fit together - and that's the gap llama-matrix fills.
-
-## Documentation
-
-- **`ARCHITECTURE.md`** - the memory model, the two phases, the crate/module map.
-- **`SPEC.md`** - schemas of record: `llama-matrix.toml`, the measurement store, the
-  matrix DSL, the param-hash, config parsing.
-- **`WORKFLOWS.md`** - the operating loops (setup → measure → build → apply),
-  written to be driven by a human or an agent.
-- **`PRINCIPLES.md`** - the design rules (never OOM, measure reality, fail loud, …).
-- **`ROADMAP.md`** - what the tool does *not* do yet, and why each is deferred.
-
-All of the above are compiled into `llama-matrix --llm`.
+Every command takes `--json`: structured output on stdout, progress and warnings on
+stderr, so a pipe stays clean. `llama-matrix --llm` prints the complete guide (this
+README, WORKFLOWS, SPEC, ARCHITECTURE, PRINCIPLES and ROADMAP), so a person or an agent
+can drive the tool from it alone. WORKFLOWS.md has a non-interactive recipe and the keys
+to gate on.
 
 ## Known limitations
 
-- v1 optimizes a **single** unified memory pool; multi-GPU / per-device budgets are
-  on the roadmap.
-- Two entries pointing at the **same weight file** (a `-nothink` twin, an alias with
-  different sampler flags) are one logical model, emitted as `(a | b)` and reserved at
-  the larger one's footprint, since the matrix must be safe for whichever loads. Two
-  *different* quant files are two units at their own footprints; merging those is
-  opt-in via `[groups]`. Where an alternation's members differ in size the reservation
-  is pessimistic by that difference - see the roadmap for per-variant packs.
-- `measure` needs a supported GPU sensor (AMD sysfs, NVIDIA, or Apple Silicon via
-  Metal unified memory); `build` works anywhere from an existing measurement store
-  and a supplied `--budget`.
-- An **image footprint is measured at `probe_image_size`** (default `1024x1024`): what
-  a diffusion model allocates scales with the resolution it generates at, so a
-  footprint probed small is only a floor for anything larger. Set it to the size you
-  actually serve (`llama-matrix configure set probe_image_size 1024x1024`).
-- A footprint whose allocation could not be **confirmed** (the load-trigger never
-  returned, or occupancy never went quiet) is still recorded, and by default still
-  planned with, while naming the sets it puts in doubt. Tighten that with
-  `configure set on_unconfirmed exclude` (leave those models out) or `error` (refuse
-  to build). An unconfirmed footprint is re-measured on the next sweep rather than
-  reused, so a store that holds none sweeps in full.
-- The **host-RAM** check needs one assumed number: how much prompt cache a
-  llama-server holds when its command does not state `-cram` (or a Gufo LLM,
-  `--cache-ram-bytes`). It defaults to 8 GB,
-  llama.cpp's own per-process default, and sets that exceed the host ceiling are named
-  rather than dropped (`configure set on_host_overflow exclude` to drop them). Set
-  `-cram <MiB>` per entry and nothing is assumed; set `host_cache_gb 0` if your
-  llama.cpp has no such cache. A store measured before host RAM was recorded gets no
-  host check, and `build` says so.
-- Model **type** is inferred from the launch command (`sd-server` → image,
-  `whisper-server` → stt, `--embedding`/`--reranking` → embed/rerank,
-  `gufo serve <task>` → that task's type, else llm). An
-  unusual backend binary falls back to `llm`; if its load-trigger then doesn't fit
-  it's recorded `FAILED` and excluded, never mis-measured. Name it in `[types]`
-  (`"my-sd-fork" = "image"`) and it is measured correctly.
+- One unified memory pool is planned; multi-GPU and per-device budgets are on the
+  roadmap.
+- Footprints are measured alone and summed. `validate` tests that sum on your box; until
+  a run has, `build` says the plan is unvalidated.
+- An **image footprint is measured at `probe_image_size`** (default `1024x1024`), since
+  what a diffusion model allocates scales with the resolution. Set it to the size you
+  serve.
+- Host RAM needs one assumed number when a command does not state its prompt cache
+  (`-cram`, or Gufo's `--cache-ram-bytes`): `host_cache_gb`, default 8 GB, llama.cpp's
+  own default. State the cache per entry and nothing is assumed.
+- Model **type** is inferred from the launch command (`sd-server` is image,
+  `whisper-server` stt, `--embedding` / `--reranking` embed / rerank, `gufo serve <task>`
+  that task, else llm). Name an unusual backend in `[types]` and it is measured
+  correctly; one that fails its load trigger is recorded `FAILED` and never mis-measured.
+- `build --apply` edits the one `config.yaml` it is given, and llama-swap reads
+  `capacities` only from a model's own stanza, so each model's stanza must live in that
+  file.
+
+## Documentation
+
+- **`WORKFLOWS.md`**: the operating loops (first run, re-measure, drift, rollback,
+  tuning, troubleshooting), written to be driven by a human or an agent.
+- **`SPEC.md`**: schemas of record: `llama-matrix.toml`, the measurement store, the
+  routing output, the param-hash, config parsing.
+- **`ARCHITECTURE.md`**: the memory model, the two phases, the crate and module map.
+- **`PRINCIPLES.md`**: the design rules (never OOM, measure reality, fail loud, …).
+- **`ROADMAP.md`**: what the tool does not do yet.
+
+All of the above are compiled into `llama-matrix --llm`.
 
 ## AI disclosure
 

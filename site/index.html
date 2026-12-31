@@ -6,23 +6,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>llama-matrix: measured co-residency for llama-swap</title>
-  <meta name="description" content="llama-matrix measures how much memory each of your llama-swap models really uses, then generates a matrix block that lets as many models run at once as fit, without exceeding VRAM. macOS and Linux.">
+  <title>llama-matrix: measured memory for llama-swap routing</title>
+  <meta name="description" content="llama-matrix measures how much memory each of your llama-swap models really uses, then gives llama-swap the numbers to keep as many models resident at once as fit, without exceeding VRAM. macOS and Linux.">
   <link rel="canonical" href="https://jakob.hviid.phd/llama-matrix/">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <!-- For search engines, link previews and LLMs (llms.txt beside this page). -->
   <link rel="alternate" type="text/markdown" href="llms.txt" title="For LLMs">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Jakob Hviid">
-  <meta property="og:title" content="llama-matrix: measured co-residency for llama-swap">
-  <meta property="og:description" content="llama-matrix measures how much memory each of your llama-swap models really uses, then generates a matrix block that lets as many models run at once as fit, without exceeding VRAM. macOS and Linux.">
+  <meta property="og:title" content="llama-matrix: measured memory for llama-swap routing">
+  <meta property="og:description" content="llama-matrix measures how much memory each of your llama-swap models really uses, then gives llama-swap the numbers to keep as many models resident at once as fit, without exceeding VRAM. macOS and Linux.">
   <meta property="og:url" content="https://jakob.hviid.phd/llama-matrix/">
   <meta property="og:image" content="https://jakob.hviid.phd/llama-matrix/icon-512.png">
   <meta property="og:image:width" content="512">
   <meta property="og:image:height" content="512">
   <meta name="twitter:card" content="summary">
   <script type="application/ld+json">
-  {"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "llama-matrix", "description": "llama-matrix measures how much memory each of your llama-swap models really uses, then generates a matrix block that lets as many models run at once as fit, without exceeding VRAM. macOS and Linux.", "url": "https://jakob.hviid.phd/llama-matrix/", "image": "https://jakob.hviid.phd/llama-matrix/icon-512.png", "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS, Linux", "license": "https://opensource.org/licenses/MIT", "sameAs": "https://github.com/jakobhviid/llama-matrix", "author": {"@type": "Person", "name": "Jakob Hviid", "url": "https://jakob.hviid.phd/"}, "isPartOf": {"@type": "CollectionPage", "name": "Software by Jakob Hviid", "url": "https://jakob.hviid.phd/software/"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "DKK"}}
+  {"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "llama-matrix", "description": "llama-matrix measures how much memory each of your llama-swap models really uses, then gives llama-swap the numbers to keep as many models resident at once as fit, without exceeding VRAM. macOS and Linux.", "url": "https://jakob.hviid.phd/llama-matrix/", "image": "https://jakob.hviid.phd/llama-matrix/icon-512.png", "applicationCategory": "DeveloperApplication", "operatingSystem": "macOS, Linux", "license": "https://opensource.org/licenses/MIT", "sameAs": "https://github.com/jakobhviid/llama-matrix", "author": {"@type": "Person", "name": "Jakob Hviid", "url": "https://jakob.hviid.phd/"}, "isPartOf": {"@type": "CollectionPage", "name": "Software by Jakob Hviid", "url": "https://jakob.hviid.phd/software/"}, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "DKK"}}
   </script>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -35,8 +35,8 @@
 
     <header class="hero">
       <div class="hero-title"><img class="hero-icon" src="icon.svg" alt="" width="88" height="88"><h1>llama-matrix</h1></div>
-      <p class="tagline">Measure how much memory each of your llama-swap models really uses, then let as many of them run
-        at once as fit, without exceeding VRAM.</p>
+      <p class="tagline">Measure how much memory each of your llama-swap models really uses, then let llama-swap keep as
+        many of them resident at once as fit, without exceeding VRAM.</p>
       <pre class="command"><code>brew trust --tap jakobhviid/tap</code><code>brew install jakobhviid/tap/llama-matrix</code></pre>
       <p class="actions">
         <a class="button" href="#install">Install</a>
@@ -48,11 +48,11 @@
     <main>
       <section id="what">
         <h2>What it does</h2>
-        <p class="section-lead"><a href="https://github.com/mostlygeek/llama-swap">llama-swap</a> can keep several
-          models resident at once, but it only trusts the combinations declared in its <code>matrix:</code> block and
-          does not check free memory. Declare one that does not fit and a model runs out of memory; declare too few and
-          headroom is wasted. llama-matrix is a companion to llama-swap, a separate project: it measures each model on
-          your machine and writes that block for you. It does nothing to your model weights.</p>
+        <p class="section-lead"><a href="https://github.com/mostlygeek/llama-swap">llama-swap</a> decides which models
+          to keep resident and which to evict, but it cannot measure what each one costs on your hardware. Guess low and
+          a load runs out of memory; guess high and models are evicted that could have stayed. llama-matrix is a
+          companion to llama-swap, a separate project: it measures each model on your machine and writes the numbers
+          into llama-swap's routing for you. It does nothing to your model weights.</p>
         <div class="features">
           <div class="feature">
             <h3>Measures real footprints</h3>
@@ -61,15 +61,16 @@
               unrelated config edit never forces a re-measure.</p>
           </div>
           <div class="feature">
-            <h3>Declares everything that fits</h3>
-            <p><code>build</code> finds every maximal combination whose measured footprints sum under the budget minus
-              a safety margin, and checks each one against host RAM as well. <code>--budget</code> keeps room for other
-              apps.</p>
+            <h3>Plans llama-swap's router</h3>
+            <p><code>build</code> sizes llama-swap's capacity pools from the budget minus a safety margin, and charges
+              each model its measured GPU and host RAM, rounded so the plan only errs on the safe side.
+              <code>--budget</code> keeps room for other apps.</p>
           </div>
           <div class="feature">
             <h3>Applies, then checks</h3>
-            <p><code>build --apply</code> backs up <code>config.yaml</code>, splices in the block, waits for the
-              hot-reload and rolls back on any anomaly. <code>validate</code> loads the tightest declared combination and compares
+            <p><code>build --apply</code> checks the llama-swap version, backs up <code>config.yaml</code> and edits it
+              by YAML structure, keeping every comment, then rolls back if llama-swap stops answering. <code>drift</code>
+              lists what has moved since, and <code>validate</code> loads the tightest combination that fits and compares
               what it occupies with the prediction.</p>
           </div>
           <div class="feature">
@@ -82,18 +83,25 @@
 
       <section id="look">
         <h2>A first look</h2>
-        <p class="section-lead">The example from the README: a roster where a couple of coders, a general model and
-          small aux services fit together, but a 122B model does not. Small services ride along in every set, each
-          pack is a group of models that may be resident together, and a heavy model runs alone.</p>
-<pre><code>matrix:
-  evict_costs:                               <span class="dim"># what to keep when something has to go</span>
-    gemma: 10                                <span class="dim">#   chat models outrank the image pool…</span>
-    z-image-turbo: 1                         <span class="dim">#   …which reloads in seconds</span>
-  sets:
-    aux:    "embed &amp; rerank &amp; whisper"       <span class="dim"># small services; ride along with every set</span>
-    <span class="ok">pack1</span>:  "gemma &amp; glm-flash &amp; +aux"       <span class="dim"># three models co-resident, under budget</span>
-    <span class="ok">pack2</span>:  "coder-30b &amp; gemma &amp; +aux"
-    <span class="warn">heavy_qwen122</span>: "qwen122 &amp; +aux"          <span class="dim"># too big to share - runs alone (+ aux)</span></code></pre>
+        <p class="section-lead">From a real 18-model roster on a 111.5 GB unified pool: the router's pools, and the
+          two lines added to the end of a model's stanza. The rest of the stanza, and of the file, is left exactly as
+          it was.</p>
+<pre><code>routing:
+  router:
+    use: capacity
+    settings:
+      capacity:
+        pools:
+          <span class="ok">gpu</span>: 107970   <span class="dim"># MiB of GPU memory, after margin, baseline and aux</span>
+          <span class="ok">ram</span>: 22650   <span class="dim"># MiB of host RAM, after margin, baseline and aux</span>
+          models: 6   <span class="dim"># models resident at once, aux not counted</span>
+          group_images: 1   <span class="dim"># one of this [groups] entry at a time</span>
+models:
+  "qwen3.8-27b-q4kxl":
+    cmd: ...   <span class="dim"># your stanza, untouched</span>
+    <span class="dim"># -- generated by llama-matrix; do not edit (llama-matrix.toml is the policy) --</span>
+    capacities: {<span class="ok">gpu</span>: 71394, <span class="ok">ram</span>: 4332, models: 1, group_images: 0}
+    evict_cost: <span class="warn">31</span></code></pre>
       </section>
 
       <section id="install">
@@ -116,7 +124,7 @@
         <div class="install-step">
           <h3>Then point it at your llama-swap, once</h3>
           <p>Finds your <code>config.yaml</code> and endpoint, detects the GPU budget and writes
-            <code>llama-matrix.toml</code>. It needs a running llama-swap with the matrix engine.</p>
+            <code>llama-matrix.toml</code>. It needs a running llama-swap, v267 or later.</p>
           <pre class="command"><code>llama-matrix setup</code></pre>
         </div>
       </section>
@@ -127,11 +135,11 @@
           <li><a href="https://github.com/jakobhviid/llama-matrix#readme">README</a>: requirements, every command and
             the known limitations</li>
           <li><a href="https://github.com/jakobhviid/llama-matrix/blob/main/WORKFLOWS.md">WORKFLOWS.md</a>: the
-            operating loops, from setup to measure, build and apply</li>
+            operating loops, from setup to measure, build, apply and drift</li>
           <li><a href="https://github.com/jakobhviid/llama-matrix/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a>: the
             memory model and how it is built</li>
           <li><a href="https://github.com/jakobhviid/llama-matrix/blob/main/SPEC.md">SPEC.md</a>: the config, the
-            measurement store and the matrix format</li>
+            measurement store and the routing it writes</li>
           <li><a href="https://github.com/jakobhviid/llama-matrix/blob/main/PRINCIPLES.md">PRINCIPLES.md</a>: the
             design rules</li>
           <li><a href="https://github.com/jakobhviid/llama-matrix/blob/main/ROADMAP.md">ROADMAP.md</a>: what it does
